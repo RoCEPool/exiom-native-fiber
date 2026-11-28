@@ -361,11 +361,11 @@ reached with `FabricPool`.
   A write sets the dirty bit of its page (cleared by the host, `dirty_cfg`). `idle` and `packets`
   let the host wait for the end of the packet being processed.
 
-First version, for the protocol and not yet for the throughput:
+First version, for the protocol and not yet for the throughput (see Wide data path for the
+version at 200 Gb/s):
 
 - One byte per cycle, one word of the pool at a time: a READ takes about 26 cycles per word, a
-  WRITE about 30 (2 nodes, 256-byte packets), so about 35 MB/s at 250 MHz. A network card at
-  200 Gb/s needs a 512-bit data path and many words in flight (bursts of the memory port).
+  WRITE about 30 (2 nodes, 256-byte packets), so about 35 MB/s at 250 MHz.
 - Two received frames wait at most: a frame coming while two wait is dropped and counted, and
   the requester sends it again (sequence NAK or timeout). A requester at full rate goes through
   this all the time; the tests check that the data is right anyway.
@@ -443,6 +443,53 @@ This is the "lookup once, then read by address" path measured in RoCEPool (reads
 to 2.4 times faster than by key on the software RDMA emulator). The allocator is first fit with
 merged free ranges, 64-byte aligned.
 
+## Wide data path: 200 Gb/s
+
+`exiom/wide.py` and `exiom/roce_wide.py`. `FabricRoCEWide` is the RoCE target with frames as beats
+of 64 bytes (`dw=64`, 512 bits) or 128 bytes (`dw=128`), the same protocol, configuration and
+status as `FabricRoCE`, so the host channel and the memory tier software drive either.
+
+- Receive: the ICRC is checked at one beat per cycle (`WideICRC`); frames go into slots of the
+  receive buffer (4 slots of one 4 KiB-MTU frame), dropped and counted when all are taken.
+- ICRC at one beat per cycle: the bytes the CRC covers (IP header to the ICRC, a multiple of 4
+  bytes for every RoCEv2 packet) do not line up with the beats, so the engine lines them up from
+  the end: zero bytes in front, from a start value that these zero bytes bring to the seed (the
+  CRC register is linear and a zero byte is an invertible step). The frame length is in the first
+  beat (IPv4 total length), so each beat gives at most one beat of CRC input, from it and the beat
+  before at a fixed offset. One beat of CRC is a XOR of table lookups, one table of 256 words per
+  byte position.
+- Processing in two stages. The decision stage checks a packet (queue pair, PSN, R_Key, range,
+  pages through the page table: two lookups, a packet spans at most two pages) and updates its
+  queue pair: two cycles per packet. The mover moves the lines of the packets, one per cycle,
+  the packets back to back: a WRITE from its receive slot to the DRAM, a READ response from the
+  DRAM to the transmit lines. The ACK of a write waits in the transmit queue for the mover to have
+  written its data.
+- Memory: the pages of the memory server are in its DRAM, through a wide port (`WideMemory`: lines
+  of `dw` bytes, one command per cycle, in-order reads; the port of a DRAM controller on
+  hardware). A packet at an address that is a multiple of `dw`, with its pages here and resident,
+  takes the fast path; pages of other nodes (through the fabric) and addresses that are not
+  multiples of `dw` take the word path; pages not resident are misses.
+- Transmit: header and payload lined up in the beats, ICRC at one beat per cycle after the
+  payload; a READ response streams from the transmit lines (a FIFO of 256 lines, the reads
+  issued while there is room).
+- DMA (`FabricHost` with `wide_mem` and `wide_host`): a transfer of whole lines to or from the DRAM
+  moves one line per cycle, up to `dma_lines` (256) lines in flight: more than a PCIe read takes.
+
+Measured in simulation (`test_fabric_roce_wide.py`, `test_fabric_host_wide.py`), bytes per cycle:
+
+| Traffic | Beats per cycle | Payload bytes per cycle |
+|---|---|---|
+| WRITE, 4 KiB packets back to back, 1 MiB, 64-byte beats | 0.996 (no packet dropped) | 62.7 |
+| READ of 256 KiB (64 responses of 4 KiB), 64-byte beats | 1.000 on the network side | 63.0 |
+| WRITE, 256 KiB, 128-byte beats | 0.983 (with the last ACK) | 122.0 |
+| READ of 256 KiB, 128-byte beats | 1.000 | 124.1 |
+| DMA 64 KiB, DRAM to host / host to DRAM (PCIe latency 100 cycles) | 0.98 / 0.91 lines | 63 / 58 |
+
+200 Gb/s is 25 GB/s: 64 bytes per cycle at 390 MHz, or 128 bytes per cycle at 195 MHz. The
+clock reached is the implementation's (Vivado); the simulation gives bytes per cycle. The fast
+path needs the page here: pages of other memory servers go through the fabric, whose links carry
+32 to 128 bits per cycle each, and move a word at a time in this version.
+
 ## Interfaces
 
 - `FabricNode(node_id, size, ports, routes, max_hops, ...)`: one node (`routes`: costs at reset,
@@ -490,7 +537,8 @@ python3 -m pytest -v test/test_topology.py test/test_fabric.py test/test_fabric_
     test/test_fabric_copy.py test/test_fabric_burst.py test/test_fabric_address.py \
     test/test_fabric_pipelined.py test/test_fabric_perf.py test/test_fabric_frame.py \
     test/test_fabric_bench.py test/test_fabric_sim.py test/test_fabric_roce.py \
-    test/test_fabric_tier.py test/test_fabric_host.py test/test_fabric_connect.py
+    test/test_fabric_tier.py test/test_fabric_host.py test/test_fabric_connect.py \
+    test/test_fabric_roce_wide.py test/test_fabric_host_wide.py
 ```
 
 - `test_topology.py`: two-tier sizes (2 to 32 nodes), growth only adds cables, costs, paths left
@@ -550,6 +598,13 @@ python3 -m pytest -v test/test_topology.py test/test_fabric.py test/test_fabric_
   recovery from a journal file (committed keys back, not committed dropped), the exchange over a
   TCP socket (queue pairs given and given back); with the RoCE target, two tenants storing and
   reading the same key by address, and a tenant refused on the region of the other.
+- `test_fabric_roce_wide.py`: wide RoCE target: writes and reads of one and several 4 KiB packets
+  through the page table, aligned (one line per cycle) and not (word path), over two pages, of
+  length 0; pages of node 1 through the fabric; losses both ways, NAKs, bad ICRC, unknown queue
+  pair; a page not resident (miss, then the retransmission goes through); throughput of WRITE
+  streams (256 KiB and 1 MiB) and of a 256 KiB READ, 64- and 128-byte beats.
+- `test_fabric_host_wide.py`: wide DMA both ways and its rate; the memory tiers through the card
+  (registers, wide DMA) while the network card writes and reads 32 KiB through the wide target.
 - `test_fabric_perf.py`: performance scenarios (see above), with floors about 25 % under the
   rates measured.
 - `test_fabric_bench.py`: the benches of `bench/fabric/sim.py` with the Migen simulator: two nodes

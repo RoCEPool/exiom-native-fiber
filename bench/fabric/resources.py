@@ -21,6 +21,10 @@ longest path only tells where to look. Compare with the device: for example a VU
 LUTs and 3456000 flip-flops.
 
     ./bench/fabric/resources.py --ports 9 --markdown build/fabric_resources.md
+
+``--roce-wide 64`` (or 128) synthesizes the RoCE target with the wide data path instead
+(exiom/roce_wide.py: 64 or 128 bytes per cycle, 4 KiB MTU, 256 queue pairs... as given), its
+memory port, network beats and fabric pool port being the pins.
 """
 
 import os
@@ -37,8 +41,13 @@ from litex.gen import *
 
 from litex.build.xilinx import XilinxPlatform
 
+from litex.soc.interconnect import stream
+
 from exiom.fabric   import *
 from exiom.topology import *
+from exiom.pool     import *
+from exiom.wide     import *
+from exiom.roce_wide import FabricRoCEWide
 
 # Device (for the comparison only) -----------------------------------------------------------------
 
@@ -78,6 +87,28 @@ class FabricNodeTop(LiteXModule):
         self.ios.add(node.requester.tag)
         if not pipelined:
             self.ios |= set(node.responder.mem.flatten())
+
+class RoCEWideTop(LiteXModule):
+    """The wide RoCE target alone: network beats, DRAM port, pool port and status as pins."""
+    def __init__(self, dw=64, qps=256, mrs=64, pt_entries=4096, window_bits=32):
+        lines  = 1 << 20
+        abits  = 20
+        self.cd_sys = ClockDomain("sys")
+        pool = Record([])
+        pool.sink   = stream.Endpoint(pool_request_layout(window_bits))
+        pool.source = stream.Endpoint(pool_result_layout())
+        mem = Record([])
+        mem.cmd = stream.Endpoint(wide_cmd_layout(dw, abits))
+        mem.rsp = stream.Endpoint(wide_rsp_layout(dw))
+        self.roce = roce = FabricRoCEWide(mem, pool, node_id=0, window_bits=window_bits, mac=0x020000e71000,
+            ip=0x0a000001, dw=dw, qps=qps, mrs=mrs, pt_entries=pt_entries, page_bits=21, pmtu=4096)
+        self.ios = {self.cd_sys.clk, self.cd_sys.rst}
+        for endpoint in [roce.sink, roce.source, pool.sink, pool.source, mem.cmd, mem.rsp, roce.miss]:
+            self.ios |= set(endpoint.flatten())
+        for record in [roce.qp_cfg, roce.mr_cfg, roce.pt_cfg, roce.dirty_cfg]:
+            self.ios |= set(record.flatten())
+        for name in ["rx_packets", "icrc_errors", "busy_drops", "acks", "naks", "fast_lines", "tx_beats", "packets"]:
+            self.ios.add(getattr(roce, name))
 
 # Synthesis ----------------------------------------------------------------------------------------
 
@@ -154,26 +185,34 @@ def main():
     parser.add_argument("--verilog",     default=None,      help="Only write the Verilog of the first configuration to this file.")
     parser.add_argument("--json",        default=None,      help="Save results to JSON file.")
     parser.add_argument("--markdown",    default=None,      help="Append the results as a Markdown table to this file.")
+    parser.add_argument("--roce-wide",   default=None,      type=int, help="The wide RoCE target instead, bytes per beat (64, 128).")
     args = parser.parse_args()
 
     results = {}
     rows    = []
+    configurations = []
+    if args.roce_wide:
+        configurations.append((f"RoCE target, {args.roce_wide}-byte beats, 256 QPs", lambda: RoCEWideTop(dw=args.roce_wide)))
+    else:
+        for ports in [int(p) for p in args.ports.split(",")]:
+            for link_width in [int(w) for w in args.link_width.split(",")]:
+                configurations.append((f"{args.nodes} nodes, {ports} ports, {link_width}-bit links",
+                    lambda ports=ports, link_width=link_width: FabricNodeTop(ports, nodes=args.nodes,
+                        link_width=link_width, pipelined=not args.wishbone, requests=args.requests,
+                        queue_depth=args.queue_depth, copy_lanes=args.copy_lanes)))
     print(f"{'Configuration':34s}" + "".join(f"{k:>10s}" for k in COLUMNS) + f"{'LUT %':>8s}{'FF %':>8s}{'Time':>8s}")
-    for ports in [int(p) for p in args.ports.split(",")]:
-        for link_width in [int(w) for w in args.link_width.split(",")]:
-            name = f"{args.nodes} nodes, {ports} ports, {link_width}-bit links"
-            top  = FabricNodeTop(ports, nodes=args.nodes, link_width=link_width, pipelined=not args.wishbone,
-                requests=args.requests, queue_depth=args.queue_depth, copy_lanes=args.copy_lanes)
-            if args.verilog:
-                write_verilog(top, args.verilog)
-                return
-            start = time.time()
-            r = results[name] = synthesize(top)
-            r["LUT%"]  = round(100*(r["LUT"] + r["LUTRAM"] + r["SRL"])/DEVICE_LUT, 1)
-            r["FF%"]   = round(100*r["FF"]/DEVICE_FF, 1)
-            r["TIME"]  = round(time.time() - start)
-            print(f"{name:34s}" + "".join(f"{str(r[k]):>10s}" for k in COLUMNS) + f"{r['LUT%']:>8}{r['FF%']:>8}{r['TIME']:>7}s", flush=True)
-            rows.append([name] + [r[k] for k in COLUMNS] + [r["LUT%"], r["FF%"], r["FAMILY"]])
+    for name, build in configurations:
+        top = build()
+        if args.verilog:
+            write_verilog(top, args.verilog)
+            return
+        start = time.time()
+        r = results[name] = synthesize(top)
+        r["LUT%"]  = round(100*(r["LUT"] + r["LUTRAM"] + r["SRL"])/DEVICE_LUT, 1)
+        r["FF%"]   = round(100*r["FF"]/DEVICE_FF, 1)
+        r["TIME"]  = round(time.time() - start)
+        print(f"{name:34s}" + "".join(f"{str(r[k]):>10s}" for k in COLUMNS) + f"{r['LUT%']:>8}{r['FF%']:>8}{r['TIME']:>7}s", flush=True)
+        rows.append([name] + [r[k] for k in COLUMNS] + [r["LUT%"], r["FF%"], r["FAMILY"]])
 
     for path in [args.json, args.markdown]:
         if path:

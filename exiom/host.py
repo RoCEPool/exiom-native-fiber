@@ -169,9 +169,18 @@ class HostMemory(LiteXModule):
 # Host Channel -------------------------------------------------------------------------------------
 
 class FabricHost(LiteXModule):
-    """Registers of ``roce`` (``FabricRoCE``) and DMA through ``pool_port`` (a pool, or a port of a
-    ``PoolArbiter``) for the host."""
-    def __init__(self, roce, pool_port):
+    """Registers of ``roce`` (``FabricRoCE`` or ``FabricRoCEWide``) and DMA through ``pool_port``
+    (a pool, or a port of a ``PoolArbiter``) for the host.
+
+    Wide DMA (with ``wide_mem``, a port of the DRAM of node ``node_id`` (``WideMemory``), and
+    ``wide_host``, the host memory side in lines (PCIe on hardware; ``WideMemory`` as its model)):
+    a transfer of whole lines of ``dw`` bytes to or from that DRAM moves one line per cycle, reads
+    in flight while the lines read before are written (``dma_lines`` lines at most: more than the
+    cycles of a PCIe read, for one line per cycle from the host). Other transfers go a word at a
+    time.
+    """
+    def __init__(self, roce, pool_port, wide_mem=None, wide_host=None, node_id=0, window_bits=None, dw=64,
+        dma_lines=256):
         self.bus  = bus  = wishbone.Interface(data_width=32, adr_width=16)
         self.host = Record([])
         self.host.cmd = hcmd = stream.Endpoint(host_cmd_layout())
@@ -275,6 +284,13 @@ class FabricHost(LiteXModule):
         ]
         self.fsm = fsm = FSM(reset_state="IDLE")
         self.comb += dma_busy.eq(~fsm.ongoing("IDLE"))
+        wide = Signal()
+        if wide_mem is not None:
+            lw    = dw//4
+            lwb   = log2_int(lw)
+            self.comb += wide.eq(
+                (dma_gadr[window_bits:window_bits + 8] == node_id) &
+                (dma_gadr[:lwb] == 0) & (dma_host[:lwb] == 0) & (dma_words[:lwb] == 0) & (dma_words != 0))
         fsm.act("IDLE",
             If(dma_start,
                 NextValue(hadr, dma_host),
@@ -282,7 +298,7 @@ class FabricHost(LiteXModule):
                 NextValue(left, dma_words),
                 NextValue(dma_done, 0),
                 NextValue(dma_status, FABRIC_OK),
-                NextState("NEXT")
+                If(wide, NextState("WIDE")).Else(NextState("NEXT")) if wide_mem is not None else NextState("NEXT")
             )
         )
         fsm.act("NEXT",
@@ -352,3 +368,64 @@ class FabricHost(LiteXModule):
             NextValue(dma_done, dma_done + 1),
             NextState("NEXT")
         )
+
+        # Wide DMA: lines read from one side (as many in flight as the buffer holds) and written to
+        # the other as they come.
+        # -------------------------------------------------------------------------------------
+        if wide_mem is not None:
+            depth = dma_lines
+            buf = stream.SyncFIFO([("data", 8*dw)], depth, buffered=False)
+            self.submodules += buf
+            issued   = Signal(32)   # Lines read.
+            written  = Signal(32)   # Lines written.
+            inflight = Signal(max=depth + 1)
+            total    = Signal(32)
+            self.comb += total.eq(left[lwb:])
+            to_fab   = Signal()
+            self.comb += to_fab.eq(dma_dir == DMA_TO_FABRIC)
+            line_mem  = Signal(32)
+            line_host = Signal(32)
+            self.comb += [
+                line_mem.eq(gadr[lwb:window_bits]),
+                line_host.eq(hadr[lwb:]),
+            ]
+            can_read = Signal()
+            rd_now   = Signal()
+            self.comb += [
+                can_read.eq(fsm.ongoing("WIDE") & (issued < total) & (buf.level + inflight + 1 < depth)),
+            ]
+            # Reads: host (to the fabric) or DRAM (to the host); writes: the other one.
+            self.comb += [
+                If(to_fab,
+                    wide_host.cmd.valid.eq(can_read), wide_host.cmd.we.eq(0),
+                    wide_host.cmd.adr.eq(line_host + issued),
+                    rd_now.eq(can_read & wide_host.cmd.ready),
+                    buf.sink.valid.eq(wide_host.rsp.valid), buf.sink.data.eq(wide_host.rsp.data),
+                    wide_mem.cmd.valid.eq(buf.source.valid), wide_mem.cmd.we.eq(1),
+                    wide_mem.cmd.adr.eq(line_mem + written), wide_mem.cmd.data.eq(buf.source.data),
+                    wide_mem.cmd.be.eq((1 << dw) - 1),
+                    buf.source.ready.eq(wide_mem.cmd.ready),
+                ).Else(
+                    wide_mem.cmd.valid.eq(can_read), wide_mem.cmd.we.eq(0),
+                    wide_mem.cmd.adr.eq(line_mem + issued),
+                    rd_now.eq(can_read & wide_mem.cmd.ready),
+                    buf.sink.valid.eq(wide_mem.rsp.valid), buf.sink.data.eq(wide_mem.rsp.data),
+                    wide_host.cmd.valid.eq(buf.source.valid), wide_host.cmd.we.eq(1),
+                    wide_host.cmd.adr.eq(line_host + written), wide_host.cmd.data.eq(buf.source.data),
+                    wide_host.cmd.be.eq((1 << dw) - 1),
+                    buf.source.ready.eq(wide_host.cmd.ready),
+                ),
+                wide_host.rsp.ready.eq(1),
+                wide_mem.rsp.ready.eq(1),
+            ]
+            wrote = Signal()
+            self.comb += wrote.eq(buf.source.valid & buf.source.ready)
+            self.sync += [
+                inflight.eq(inflight + rd_now - buf.sink.valid),
+                If(rd_now, issued.eq(issued + 1)),
+                If(wrote, written.eq(written + 1), dma_done.eq(dma_done + lw)),
+                If(fsm.ongoing("IDLE"), issued.eq(0), written.eq(0)),
+            ]
+            fsm.act("WIDE",
+                If(written == total, NextState("IDLE"))
+            )
