@@ -15,16 +15,20 @@ Requester, Responder with the memory port, copies. The links (transceivers, link
 memory and its controller, and the user logic are not in the node: their signals are the pins of
 the design synthesized.
 
-What it gives: cells after synthesis (LUT, FF, LUT RAM, block RAM, carry) and the longest
-combinational path in cells. What it does not give: timing (no placement, no routing) - the
-longest path only tells where to look. Compare with the device: for example a VU13P has 1728000
+What it gives: cells after synthesis (LUT, FF, LUT RAM, block RAM, carry) and the logic levels
+of the longest path between registers (PATH: LUTs, MUXFs and CARRYs on it). What it does not give:
+timing (no placement, no routing) - the levels only tell where to look. Compare with the device: for example a VU13P has 1728000
 LUTs and 3456000 flip-flops.
 
     ./bench/fabric/resources.py --ports 9 --markdown build/fabric_resources.md
 
 ``--roce-wide 64`` (or 128) synthesizes the RoCE target with the wide data path instead
-(exiom/roce_wide.py: 64 or 128 bytes per cycle, 4 KiB MTU, 256 queue pairs... as given), its
-memory port, network beats and fabric pool port being the pins.
+(exiom/roce_wide.py: 64 or 128 bytes per cycle, 4 KiB MTU, 16 queue pairs, 16 regions, 1024
+page table entries), its memory port, network beats and fabric pool port being the pins; and the
+ICRC engine alone (``WideICRC``: one of the two in the target), both with the XOR form of the
+CRC (the table form is for simulation). The queue pair and region tables
+and the dirty bits are registers here: hundreds of queue pairs need them in block RAM (a
+synthesis with 256 queue pairs and 4096 entries ran out of the memory of the CI runner).
 """
 
 import os
@@ -88,9 +92,17 @@ class FabricNodeTop(LiteXModule):
         if not pipelined:
             self.ios |= set(node.responder.mem.flatten())
 
+class ICRCTop(LiteXModule):
+    """The ICRC engine of the wide data path alone."""
+    def __init__(self, dw=64):
+        self.cd_sys = ClockDomain("sys")
+        self.icrc = icrc = WideICRC(dw, "xor")
+        self.ios = {self.cd_sys.clk, self.cd_sys.rst, icrc.data, icrc.first, icrc.valid, icrc.advance,
+            icrc.length, icrc.done, icrc.icrc}
+
 class RoCEWideTop(LiteXModule):
     """The wide RoCE target alone: network beats, DRAM port, pool port and status as pins."""
-    def __init__(self, dw=64, qps=256, mrs=64, pt_entries=4096, window_bits=32):
+    def __init__(self, dw=64, qps=16, mrs=16, pt_entries=1024, window_bits=32):
         lines  = 1 << 20
         abits  = 20
         self.cd_sys = ClockDomain("sys")
@@ -101,7 +113,8 @@ class RoCEWideTop(LiteXModule):
         mem.cmd = stream.Endpoint(wide_cmd_layout(dw, abits))
         mem.rsp = stream.Endpoint(wide_rsp_layout(dw))
         self.roce = roce = FabricRoCEWide(mem, pool, node_id=0, window_bits=window_bits, mac=0x020000e71000,
-            ip=0x0a000001, dw=dw, qps=qps, mrs=mrs, pt_entries=pt_entries, page_bits=21, pmtu=4096)
+            ip=0x0a000001, dw=dw, qps=qps, mrs=mrs, pt_entries=pt_entries, page_bits=21, pmtu=4096,
+            crc_impl="xor")
         self.ios = {self.cd_sys.clk, self.cd_sys.rst}
         for endpoint in [roce.sink, roce.source, pool.sink, pool.source, mem.cmd, mem.rsp, roce.miss]:
             self.ios |= set(endpoint.flatten())
@@ -141,10 +154,70 @@ def parse_stat(stat):
                 results["CELLS"][cell] = int(count)
     return results
 
-def parse_ltp(ltp):
-    """Cells of the longest combinational path (Yosys ltp)."""
-    m = re.search(r"Longest topological path in \S+ \(length=(\d+)\)", ltp)
-    return int(m.group(1)) if m else None
+SEQUENTIAL = re.compile(r"(FD.*|SRL.*|RAM.*|DSP.*|BUFG.*|[IO]BUF.*|\$.*dff.*|\$mem.*)")
+LEVEL      = re.compile(r"(LUT\d|MUXF\d|CARRY\d)")
+OUTPUTS    = {"O", "O5", "O6", "CO", "Q", "Y"}
+
+def parse_levels(netlist):
+    """Logic levels (LUTs, MUXFs, CARRYs) of the longest path from a register, memory or pin to
+    one (the netlist of synth_xilinx as JSON). Yosys ltp -noff counts through the FFs of the
+    Xilinx library, which it does not know as FFs: a path through the whole design."""
+    module = netlist["modules"]["top"]
+    driver, inputs = {}, {}
+    for name, cell in module["cells"].items():
+        if SEQUENTIAL.fullmatch(cell["type"]):
+            continue
+        dirs = cell.get("port_directions", {})
+        def is_out(port):
+            return dirs[port] == "output" if port in dirs else port in OUTPUTS
+        inputs[name] = [b for p, bits in cell["connections"].items() if not is_out(p) for b in bits if isinstance(b, int)]
+        for p, bits in cell["connections"].items():
+            if is_out(p):
+                for b in bits:
+                    if isinstance(b, int):
+                        driver[b] = name
+    depth, worst = {}, {}
+    for root in inputs:
+        stack = [(root, False)]
+        while stack:
+            name, ready = stack.pop()
+            if name in depth:
+                continue
+            preds = {driver[b] for b in inputs[name] if b in driver}
+            if not ready:
+                stack.append((name, True))
+                stack.extend((p, False) for p in preds if p not in depth)
+                continue
+            weight = 1 if LEVEL.fullmatch(module["cells"][name]["type"]) else 0
+            best = max(preds, key=lambda p: depth.get(p, 0), default=None)
+            depth[name] = weight + (depth.get(best, 0) if best else 0)
+            worst[name] = best
+    if not depth:
+        return 0, []
+    # Named nets along the longest path, from its start: where to look.
+    names = {}
+    for net, info in module["netnames"].items():
+        if not info.get("hide_name"):
+            for b in info["bits"]:
+                if isinstance(b, int):
+                    names.setdefault(b, net)
+    end = max(depth, key=depth.get)
+    path, name = [], end
+    while name:
+        path.append(name)
+        name = worst.get(name)
+    # From: the registers or pins feeding its first cell; to: the registers or pins it feeds.
+    first = path[-1]
+    nets  = ["from " + names[b] for b in inputs[first] if b not in driver and b in names]
+    outs  = {b for p, bits in module["cells"][end]["connections"].items() for b in bits if driver.get(b) == end}
+    for cell in module["cells"].values():
+        if SEQUENTIAL.fullmatch(cell["type"]):
+            dirs = cell.get("port_directions", {})
+            ins  = {b for p, bits in cell["connections"].items() if dirs.get(p, "input" if p not in OUTPUTS else "output") == "input" for b in bits}
+            if ins & outs:
+                nets += ["to " + names[b] for p, bits in cell["connections"].items() if p in OUTPUTS for b in bits if b in names]
+    nets += ["to " + names[b] for b in outs if b in names and any(b in pb["bits"] for pb in module.get("ports", {}).values())]
+    return depth[end], nets
 
 def write_verilog(top, path):
     platform = XilinxPlatform(DEVICE, io=[])
@@ -159,11 +232,11 @@ def synthesize(top, families=("xcup", "xcu", None)):
             # Older Yosys do not know every family: next one.
             option = f"-family {family} " if family else ""
             script = (f"read_verilog {v}; synth_xilinx {option}-top top -flatten; "
-                f"tee -o {tmp}/stat.txt stat; tee -o {tmp}/ltp.txt ltp -noff")
+                f"tee -o {tmp}/stat.txt stat; write_json {tmp}/net.json")
             run = subprocess.run(["yosys", "-q", "-p", script], capture_output=True, text=True)
             if run.returncode == 0:
                 results = parse_stat(open(os.path.join(tmp, "stat.txt")).read())
-                results["PATH"]   = parse_ltp(open(os.path.join(tmp, "ltp.txt")).read())
+                results["PATH"], results["WHERE"] = parse_levels(json.load(open(os.path.join(tmp, "net.json"))))
                 results["FAMILY"] = family or "default"
                 return results
             error = run.stderr[-2000:]
@@ -192,7 +265,8 @@ def main():
     rows    = []
     configurations = []
     if args.roce_wide:
-        configurations.append((f"RoCE target, {args.roce_wide}-byte beats, 256 QPs", lambda: RoCEWideTop(dw=args.roce_wide)))
+        configurations.append((f"ICRC engine, {args.roce_wide}-byte beats", lambda: ICRCTop(dw=args.roce_wide)))
+        configurations.append((f"RoCE target, {args.roce_wide}-byte beats, 16 QPs", lambda: RoCEWideTop(dw=args.roce_wide)))
     else:
         for ports in [int(p) for p in args.ports.split(",")]:
             for link_width in [int(w) for w in args.link_width.split(",")]:
@@ -212,6 +286,7 @@ def main():
         r["FF%"]   = round(100*r["FF"]/DEVICE_FF, 1)
         r["TIME"]  = round(time.time() - start)
         print(f"{name:34s}" + "".join(f"{str(r[k]):>10s}" for k in COLUMNS) + f"{r['LUT%']:>8}{r['FF%']:>8}{r['TIME']:>7}s", flush=True)
+        print("    longest path through: " + ", ".join(r["WHERE"][:12]), flush=True)
         rows.append([name] + [r[k] for k in COLUMNS] + [r["LUT%"], r["FF%"], r["FAMILY"]])
 
     for path in [args.json, args.markdown]:
@@ -223,7 +298,7 @@ def main():
         new = not os.path.exists(args.markdown)
         with open(args.markdown, "a") as f:
             if new:
-                header = ["Node"] + ["LUT", "FF", "LUT RAM", "Block RAM", "Carry", "MUXF", "Longest path (cells)",
+                header = ["Node"] + ["LUT", "FF", "LUT RAM", "Block RAM", "Carry", "MUXF", "Logic levels",
                     "LUT % of VU13P", "FF % of VU13P", "Yosys family"]
                 f.write("| " + " | ".join(header) + " |\n|" + "---|"*len(header) + "\n")
             for row in rows:

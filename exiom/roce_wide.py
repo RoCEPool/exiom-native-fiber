@@ -71,7 +71,8 @@ class FabricRoCEWide(LiteXModule):
     ``pool``: ``FabricPool`` (or a port of a ``PoolArbiter``) for the pages of the other nodes.
     """
     def __init__(self, mem, pool, node_id, window_bits, mac, ip, dw=64, qpn_base=0x100, qps=4,
-        mrs=4, pt_entries=256, page_bits=12, pmtu=4096, cnp_interval=1024, slots=4, fifo_lines=256):
+        mrs=4, pt_entries=256, page_bits=12, pmtu=4096, cnp_interval=1024, slots=4, fifo_lines=256,
+        crc_impl="table"):
         assert dw in (64, 128)
         assert pmtu in (256, 512, 1024, 2048, 4096) and pmtu % dw == 0
         assert page_bits >= log2_int(pmtu), "A packet spans at most two pages."
@@ -197,6 +198,30 @@ class FabricRoCEWide(LiteXModule):
         self.specials += rbuf, rbuf_wr, rbuf_rd, rbuf_mv
 
         self.fifo = fifo = stream.SyncFIFO(wide_packet_layout(slot_bits), slots, buffered=False)
+        self.comb += sink.ready.eq(1)
+
+        # The ICRC engine takes the beats as they come; the receive path below sees them
+        # WideICRC.LATENCY cycles later, with the ICRC of the frame ready at its last beat.
+        rx_icrc = WideICRC(dw, crc_impl)
+        self.submodules += rx_icrc
+        t_in    = Signal(16 - dbits)
+        flen_in = Signal(16)
+        self.comb += [
+            rx_icrc.data.eq(sink.data),
+            rx_icrc.first.eq(t_in == 0),
+            rx_icrc.valid.eq(sink.valid),
+            rx_icrc.advance.eq(sink.valid),
+            rx_icrc.length.eq(Mux(t_in == 0, 14 + Cat(sink.data[8*17:8*18], sink.data[8*16:8*17]), flen_in)),
+        ]
+        self.sync += If(sink.valid,
+            t_in.eq(Mux(sink.last, 0, t_in + 1)),
+            If(t_in == 0, flen_in.eq(rx_icrc.length)),
+        )
+        stages = [sink] + [stream.Endpoint(beat_layout(dw)) for _ in range(WideICRC.LATENCY)]
+        for i in range(WideICRC.LATENCY):
+            self.sync += [stages[i + 1].valid.eq(stages[i].valid), stages[i + 1].data.eq(stages[i].data),
+                stages[i + 1].last.eq(stages[i].last), stages[i + 1].bytes.eq(stages[i].bytes)]
+        rxd = stages[-1]
 
         used      = Signal(max=slots + 1)       # Slots holding a frame not done with.
         accept    = Signal()
@@ -215,25 +240,16 @@ class FabricRoCEWide(LiteXModule):
         self.comb += [
             first.eq(t == 0),
             take.eq(Mux(first, fifo.sink.ready & (used < slots), taking)),
-            flen_now.eq(Mux(first, 14 + Cat(beat_byte(sink.data, 17), beat_byte(sink.data, 16)), flen)),
+            flen_now.eq(Mux(first, 14 + Cat(beat_byte(rxd.data, 17), beat_byte(rxd.data, 16)), flen)),
         ]
 
-        rx_icrc = WideICRC(dw)
-        self.submodules += rx_icrc
-        self.comb += [
-            rx_icrc.data.eq(sink.data),
-            rx_icrc.first.eq(first),
-            rx_icrc.valid.eq(sink.valid),
-            rx_icrc.advance.eq(sink.valid),
-            rx_icrc.length.eq(flen_now),
-        ]
 
         # Headers: of beat 0 and 1, with the current beat when it is one of them.
         hdr_now = Signal(8*2*dw)
         self.comb += [
             hdr_now.eq(hdr),
-            If(t == 0, hdr_now[:8*dw].eq(sink.data)),
-            If(t == 1, hdr_now[8*dw:].eq(sink.data)),
+            If(t == 0, hdr_now[:8*dw].eq(rxd.data)),
+            If(t == 1, hdr_now[8*dw:].eq(rxd.data)),
         ]
         def be(first_byte, length):
             return Cat(*[hdr_now[8*(first_byte + length - 1 - i):8*(first_byte + length - i)] for i in range(length)])
@@ -243,12 +259,12 @@ class FabricRoCEWide(LiteXModule):
         rx_off    = Signal(dbits + 2)
         icrc_rx   = Signal(32)
         self.comb += [
-            rx_window.eq(Cat(prev_raw, sink.data)),
+            rx_window.eq(Cat(prev_raw, rxd.data)),
             rx_off.eq(flen_now - 4 - (t << dbits) + dw),
             Case(rx_off, {k: icrc_rx.eq(rx_window[8*k:8*k + 32]) for k in range(dw - 2, 2*dw - 4, 4)}),
         ]
         received = Signal(16)
-        self.comb += received.eq((t << dbits) + sink.bytes)
+        self.comb += received.eq((t << dbits) + rxd.bytes)
 
         mine = Signal()
         self.comb += mine.eq(
@@ -261,10 +277,9 @@ class FabricRoCEWide(LiteXModule):
         self.comb += icrc_ok.eq(icrc_rx == rx_icrc.icrc)
 
         self.comb += [
-            sink.ready.eq(1),
-            rbuf_wr.adr.eq(Cat(t[:sbbits], wslot)),
-            rbuf_wr.dat_w.eq(sink.data),
-            rbuf_wr.we.eq(sink.valid & take & fits),
+                        rbuf_wr.adr.eq(Cat(t[:sbbits], wslot)),
+            rbuf_wr.dat_w.eq(rxd.data),
+            rbuf_wr.we.eq(rxd.valid & take & fits),
             fifo.sink.slot.eq(wslot),
             fifo.sink.length.eq(flen_now),
             fifo.sink.opcode.eq(be(42, 1)),
@@ -276,15 +291,15 @@ class FabricRoCEWide(LiteXModule):
             fifo.sink.rkey.eq(be(62, 4)),
             fifo.sink.dlen.eq(be(66, 4)),
             fifo.sink.ce.eq(hdr_now[8*15:8*15 + 2] == 0b11),
-            fifo.sink.valid.eq(sink.valid & sink.last & mine & icrc_ok & take & (received <= slot_beats*dw)),
+            fifo.sink.valid.eq(rxd.valid & rxd.last & mine & icrc_ok & take & (received <= slot_beats*dw)),
             accept.eq(fifo.sink.valid),
         ]
-        self.sync += If(sink.valid,
-            prev_raw.eq(sink.data),
-            If(t == 0, hdr[:8*dw].eq(sink.data), flen.eq(flen_now), taking.eq(fifo.sink.ready & (used < slots))),
-            If(t == 1, hdr[8*dw:].eq(sink.data)),
+        self.sync += If(rxd.valid,
+            prev_raw.eq(rxd.data),
+            If(t == 0, hdr[:8*dw].eq(rxd.data), flen.eq(flen_now), taking.eq(fifo.sink.ready & (used < slots))),
+            If(t == 1, hdr[8*dw:].eq(rxd.data)),
             t.eq(t + 1),
-            If(sink.last,
+            If(rxd.last,
                 t.eq(0),
                 If(~mine | (received > slot_beats*dw),
                     ignored.eq(ignored + 1)
@@ -374,56 +389,77 @@ class FabricRoCEWide(LiteXModule):
         ]
         # CNP: 16 bytes of zeros after the BTH (the payload of zeros): nothing more to do.
 
-        tx_icrc = WideICRC(dw)
+        # The beats go through a FIFO to the output, the ICRC engine taking them as they enter
+        # it: the beats with ICRC bytes wait at the output for the ICRC of their frame (once
+        # the FIFO holds WideICRC.LATENCY beats, they do not).
+        ipos   = Signal(16)
+        ibeat  = Signal(16 - dbits)
+        ioff   = Signal(dbits)
+        self.comb += [
+            ipos.eq(flen_tx - 4),
+            ibeat.eq(ipos >> dbits),
+            ioff.eq(ipos[:dbits]),
+        ]
+        obuf = stream.SyncFIFO(beat_layout(dw) + [("role", 2), ("ioff", dbits)], 8, buffered=False)
+        iq   = stream.SyncFIFO([("icrc", 32)], 16, buffered=False)
+        self.submodules += obuf, iq
+        tx_icrc = WideICRC(dw, crc_impl)
         self.submodules += tx_icrc
         tx_go = Signal()
         self.comb += [
             tx_icrc.data.eq(plain),
             tx_icrc.first.eq(tt == 0),
-            tx_icrc.valid.eq(source.valid),
-            tx_icrc.advance.eq(source.valid & source.ready),
+            tx_icrc.valid.eq(obuf.sink.valid),
+            tx_icrc.advance.eq(tx_go),
             tx_icrc.length.eq(flen_tx),
-        ]
-        # ICRC at N - 4: bytes in this beat, the rest in the next one.
-        ipos   = Signal(16)
-        ibeat  = Signal(16 - dbits)
-        ioff   = Signal(dbits)
-        held   = Signal(32)
-        out    = Signal(8*dw)
-        self.comb += [
-            ipos.eq(flen_tx - 4),
-            ibeat.eq(ipos >> dbits),
-            ioff.eq(ipos[:dbits]),
-            out.eq(plain),
-            If(tt == ibeat,
-                Case(ioff, {k: [out[8*(k + i):8*(k + i + 1)].eq(tx_icrc.icrc[8*i:8*(i + 1)])
-                    for i in range(min(4, dw - k))] for k in range(2, dw, 4)})
-            ).Elif(tt == ibeat + 1,
-                Case(ioff, {k: [out[8*i:8*(i + 1)].eq(held[8*(dw - k + i):8*(dw - k + i + 1)])
-                    for i in range(max(0, k + 4 - dw))] for k in range(2, dw, 4)})
-            ),
+            iq.sink.valid.eq(tx_icrc.done),
+            iq.sink.icrc.eq(tx_icrc.icrc),
         ]
         gate = Signal()
         self.comb += gate.eq(~r.wait | ~(jobs_done - r.job)[7])
         self.comb += [
-            source.valid.eq(r.valid & gate & (~need | lines.source.valid)),
-            source.data.eq(out),
-            source.last.eq(tt == nbeats - 1),
-            source.bytes.eq(flen_tx - ((nbeats - 1) << dbits)),
-            tx_go.eq(source.valid & source.ready),
+            obuf.sink.valid.eq(r.valid & gate & (~need | lines.source.valid)),
+            obuf.sink.data.eq(plain),
+            obuf.sink.last.eq(tt == nbeats - 1),
+            obuf.sink.bytes.eq(flen_tx - ((nbeats - 1) << dbits)),
+            obuf.sink.role.eq(Mux(tt == ibeat, 1, Mux(tt == ibeat + 1, 2, 0))),
+            obuf.sink.ioff.eq(ioff),
+            tx_go.eq(obuf.sink.valid & obuf.sink.ready),
             lines.source.ready.eq(tx_go & need),
-            r.ready.eq(tx_go & source.last),
+            r.ready.eq(tx_go & obuf.sink.last),
         ]
         self.sync += [
             If(r.valid & need & ~lines.source.valid, tx_stalls.eq(tx_stalls + 1)),
             If(tx_go,
-                tx_beats.eq(tx_beats + 1),
                 prevpay.eq(curpay),
-                If(tt == ibeat, held.eq(tx_icrc.icrc)),
                 tt.eq(tt + 1),
-                If(source.last, tt.eq(0))
+                If(obuf.sink.last, tt.eq(0))
             )
         ]
+
+        # Output: ICRC at N - 4, its bytes in the beat of role 1, the rest in the next one.
+        ob    = obuf.source
+        icrc  = iq.source.icrc
+        out   = Signal(8*dw)
+        ready = Signal()
+        self.comb += [
+            out.eq(ob.data),
+            If(ob.role == 1,
+                Case(ob.ioff, {k: [out[8*(k + i):8*(k + i + 1)].eq(icrc[8*i:8*(i + 1)])
+                    for i in range(min(4, dw - k))] for k in range(2, dw, 4)})
+            ).Elif(ob.role == 2,
+                Case(ob.ioff, {k: [out[8*i:8*(i + 1)].eq(icrc[8*(dw - k + i):8*(dw - k + i + 1)])
+                    for i in range(max(0, k + 4 - dw))] for k in range(2, dw, 4)})
+            ),
+            ready.eq((ob.role == 0) | iq.source.valid),
+            source.valid.eq(ob.valid & ready),
+            source.data.eq(out),
+            source.last.eq(ob.last),
+            source.bytes.eq(ob.bytes),
+            ob.ready.eq(source.ready & ready),
+            iq.source.ready.eq(source.valid & source.ready & ob.last),
+        ]
+        self.sync += If(source.valid & source.ready, tx_beats.eq(tx_beats + 1))
 
         # Memory port: answers of reads to the payload lines (0) or to the word path (1).
         dest = stream.SyncFIFO([("slow", 1)], fifo_lines, buffered=False)
@@ -647,7 +683,8 @@ class FabricRoCEWide(LiteXModule):
 
         self.fsm = fsm = FSM(reset_state="IDLE")
         self.comb += [
-            self.idle.eq(fsm.ongoing("IDLE") & ~e.valid),
+            self.idle.eq(fsm.ongoing("IDLE") & ~e.valid & ~obuf.source.valid &
+                ~reduce(or_, [st.valid for st in stages[1:]])),
             rd_slot.eq(Mux(fsm.ongoing("IDLE"), e.slot, rslot)),
         ]
         sh_c = Signal()

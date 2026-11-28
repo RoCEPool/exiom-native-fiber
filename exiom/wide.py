@@ -21,9 +21,12 @@ processes ``q`` zero bytes then the ``L`` bytes, ``q`` such that ``q + L`` is a 
 linear, and a zero byte is an invertible step). The frame length is known from the first beat
 (IPv4 total length), so is ``q``; each beat then gives at most one full beat of CRC input,
 taken from it and the beat before at a fixed offset for the frame, and the last one ends where
-the ICRC starts. The CRC of a beat is a XOR of table lookups (one table of 256 words per byte
-position): a cost in LUTs or block RAM, one cycle, any width.
+the ICRC starts. The CRC register is linear: after a beat it is the register after ``dw`` zero
+bytes (a XOR of its 32 bits per bit) XOR a term of the beat alone (a XOR of its bits), which is
+computed a stage ahead; the only loop is the 32-bit one.
 """
+
+from functools import lru_cache
 
 from migen import *
 
@@ -81,31 +84,65 @@ def icrc_start(q):
     columns = [_zero(1 << i, q) for i in range(32)]
     return _solve(columns, ROCE_ICRC_SEED)
 
+@lru_cache(maxsize=None)
 def crc_tables(dw):
     """Tables of one CRC step over ``dw`` bytes: (register byte tables, data byte tables)."""
     state = [[_zero(v << (8*k), dw) for v in range(256)] for k in range(4)]
     data  = [[_zero(crc32_update(0, b), dw - 1 - i) for b in range(256)] for i in range(dw)]
     return state, data
 
-def crc_beat(crc, beat, tables):
-    """Expression of the CRC register after the ``dw`` bytes of ``beat``."""
-    state, data = tables
-    terms = [Array(Constant(x, 32) for x in t)[crc[8*k:8*k + 8]] for k, t in enumerate(state)]
-    terms += [Array(Constant(x, 32) for x in t)[beat[8*i:8*i + 8]] for i, t in enumerate(data)]
-    expr = terms[0]
-    for t in terms[1:]:
-        expr = expr ^ t
-    return expr
+@lru_cache(maxsize=None)
+def crc_matrices(dw):
+    """Bits of one CRC step over ``dw`` bytes as XORs: for each of the 32 bits of the result,
+    the bits of the register (state) and of the beat (data) it is the XOR of."""
+    scol = [_zero(1 << j, dw) for j in range(32)]
+    dcol = [_zero(crc32_update(0, 1 << (i % 8)), dw - 1 - i//8) for i in range(8*dw)]
+    state = [[j for j in range(32) if (scol[j] >> b) & 1] for b in range(32)]
+    data  = [[i for i in range(8*dw) if (dcol[i] >> b) & 1] for b in range(32)]
+    return state, data
+
+def xor_tree(terms):
+    """Balanced XOR of expressions (a tree, not a chain: log depth after synthesis)."""
+    terms = list(terms)
+    if not terms:
+        return Constant(0, 1)
+    while len(terms) > 1:
+        terms = [terms[i] ^ terms[i + 1] if i + 1 < len(terms) else terms[i] for i in range(0, len(terms), 2)]
+    return terms[0]
+
+def crc_state(crc, dw, impl):
+    """Expression of ``dw`` zero bytes applied to the CRC register ``crc``."""
+    if impl == "xor":
+        state, _ = crc_matrices(dw)
+        return Cat(*[xor_tree(crc[j] for j in bits) for bits in state])
+    state, _ = crc_tables(dw)
+    return xor_tree(Array(Constant(x, 32) for x in t)[crc[8*k:8*k + 8]] for k, t in enumerate(state))
+
+def crc_data(beat, dw, impl):
+    """Expression of the ``dw`` bytes of ``beat`` applied to a CRC register of zero."""
+    if impl == "xor":
+        _, data = crc_matrices(dw)
+        return Cat(*[xor_tree(beat[i] for i in bits) for bits in data])
+    _, data = crc_tables(dw)
+    return xor_tree(Array(Constant(x, 32) for x in t)[beat[8*i:8*i + 8]] for i, t in enumerate(data))
 
 # ICRC --------------------------------------------------------------------------------------------
 
 class WideICRC(LiteXModule):
-    """ICRC of frames given one beat per cycle: ``valid`` (the outputs are for this beat), then
-    ``advance`` (the beat is taken: by default ``valid``); ``first`` on the first beat with the
-    frame ``length`` (bytes). ``icrc``: the ICRC (as sent: least significant byte first) once
-    ``done`` (the beat where the covered bytes end) or after it, until the next frame."""
-    def __init__(self, dw=64):
+    """ICRC of frames given one beat per cycle: ``valid``, then ``advance`` (the beat is taken);
+    ``first`` on the first beat with the frame ``length`` (bytes). ``done`` pulses ``LATENCY``
+    cycles after the beat where the covered bytes end was taken, ``icrc`` (as sent: least
+    significant byte first) then holds the ICRC of the frame until the next ``done``.
+
+    Three stages: lining up the CRC input of the beat; its data term (a XOR over the beat);
+    the register (data term XOR the register after ``dw`` zero bytes: a XOR of 32 bits, the only
+    feedback). ``impl``: "xor" (XOR trees, for synthesis) or "table" (table lookups, the same
+    function: faster to simulate)."""
+    LATENCY = 3
+
+    def __init__(self, dw=64, impl="table"):
         assert dw in (64, 128)
+        assert impl in ("xor", "table")
         self.data    = data    = Signal(8*dw)
         self.first   = first   = Signal()
         self.valid   = valid   = Signal()
@@ -116,7 +153,6 @@ class WideICRC(LiteXModule):
 
         # # #
 
-        tables = crc_tables(dw)
         dbits  = log2_int(dw)
 
         # Zero bytes in front: q = -(length - 18) mod dw; the CRC input starts at frame byte
@@ -171,7 +207,6 @@ class WideICRC(LiteXModule):
         j   = Signal(16 - dbits)
         tc  = Signal(16 - dbits)
         jc  = Signal(16 - dbits)
-        crc = Signal(32)
         self.comb += [
             tc.eq(Mux(first, 0, t)),
             jc.eq(Mux(first, 0, j)),
@@ -179,23 +214,54 @@ class WideICRC(LiteXModule):
         emit = Signal()
         self.comb += emit.eq(valid & (~late | (tc != 0)) & (jc < nc))
 
-        start = Signal(32)
-        self.comb += Case(qc, {k: start.eq(icrc_start(k)) for k in range(0, dw, 4)})
-        base = Signal(32)
-        nxt  = Signal(32)
-        self.comb += [
-            base.eq(Mux(jc == 0, start, crc)),
-            nxt.eq(crc_beat(base, piece, tables)),
-            done.eq(emit & (jc == nc - 1)),
-            icrc.eq(Mux(done, nxt, crc) ^ 0xffffffff),
-        ]
+        # The register after dw zero bytes from the start value (start of a frame).
+        sstart = Signal(32)
+        self.comb += Case(qc, {k: sstart.eq(_zero(icrc_start(k), dw)) for k in range(0, dw, 4)})
+
         self.sync += If(advance,
             prev.eq(masked),
             t.eq(tc + 1),
             If(first, q.eq(q_now), n.eq(n_now)),
             j.eq(jc + emit),
-            If(emit, crc.eq(nxt)),
         )
+
+        # Stage 1: the beat lined up.
+        p1_emit  = Signal()
+        p1_init  = Signal()
+        p1_done  = Signal()
+        p1_piece = Signal(8*dw)
+        p1_start = Signal(32)
+        self.sync += [
+            p1_emit.eq(advance & emit),
+            p1_done.eq(advance & emit & (jc == nc - 1)),
+            p1_init.eq(jc == 0),
+            p1_piece.eq(piece),
+            p1_start.eq(sstart),
+        ]
+
+        # Stage 2: its data term.
+        p2_emit  = Signal()
+        p2_init  = Signal()
+        p2_done  = Signal()
+        p2_data  = Signal(32)
+        p2_start = Signal(32)
+        self.sync += [
+            p2_emit.eq(p1_emit),
+            p2_init.eq(p1_init),
+            p2_done.eq(p1_done),
+            p2_data.eq(crc_data(p1_piece, dw, impl)),
+            p2_start.eq(p1_start),
+        ]
+
+        # Stage 3: the register.
+        crc = Signal(32)
+        nxt = Signal(32)
+        self.comb += nxt.eq(Mux(p2_init, p2_start, crc_state(crc, dw, impl)) ^ p2_data)
+        self.sync += [
+            If(p2_emit, crc.eq(nxt)),
+            done.eq(p2_done),
+            If(p2_done, icrc.eq(nxt ^ 0xffffffff)),
+        ]
 
 # Wide Memory -------------------------------------------------------------------------------------
 
