@@ -176,7 +176,7 @@ def parse_levels(netlist):
                 for b in bits:
                     if isinstance(b, int):
                         driver[b] = name
-    depth = {}
+    depth, worst = {}, {}
     for root in inputs:
         stack = [(root, False)]
         while stack:
@@ -189,8 +189,30 @@ def parse_levels(netlist):
                 stack.extend((p, False) for p in preds if p not in depth)
                 continue
             weight = 1 if LEVEL.fullmatch(module["cells"][name]["type"]) else 0
-            depth[name] = weight + max((depth.get(p, 0) for p in preds), default=0)
-    return max(depth.values(), default=0)
+            best = max(preds, key=lambda p: depth.get(p, 0), default=None)
+            depth[name] = weight + (depth.get(best, 0) if best else 0)
+            worst[name] = best
+    if not depth:
+        return 0, []
+    # Named nets along the longest path, from its start: where to look.
+    names = {}
+    for net, info in module["netnames"].items():
+        if not info.get("hide_name"):
+            for b in info["bits"]:
+                if isinstance(b, int):
+                    names.setdefault(b, net)
+    end = max(depth, key=depth.get)
+    path, name = [], end
+    while name:
+        path.append(name)
+        name = worst.get(name)
+    nets = []
+    for cell in reversed(path):
+        for p, bits in module["cells"][cell]["connections"].items():
+            for b in bits:
+                if isinstance(b, int) and driver.get(b) == cell and b in names and names[b] not in nets:
+                    nets.append(names[b])
+    return depth[end], nets
 
 def write_verilog(top, path):
     platform = XilinxPlatform(DEVICE, io=[])
@@ -209,7 +231,7 @@ def synthesize(top, families=("xcup", "xcu", None)):
             run = subprocess.run(["yosys", "-q", "-p", script], capture_output=True, text=True)
             if run.returncode == 0:
                 results = parse_stat(open(os.path.join(tmp, "stat.txt")).read())
-                results["PATH"]   = parse_levels(json.load(open(os.path.join(tmp, "net.json"))))
+                results["PATH"], results["WHERE"] = parse_levels(json.load(open(os.path.join(tmp, "net.json"))))
                 results["FAMILY"] = family or "default"
                 return results
             error = run.stderr[-2000:]
@@ -259,6 +281,7 @@ def main():
         r["FF%"]   = round(100*r["FF"]/DEVICE_FF, 1)
         r["TIME"]  = round(time.time() - start)
         print(f"{name:34s}" + "".join(f"{str(r[k]):>10s}" for k in COLUMNS) + f"{r['LUT%']:>8}{r['FF%']:>8}{r['TIME']:>7}s", flush=True)
+        print("    longest path through: " + ", ".join(r["WHERE"][:12]), flush=True)
         rows.append([name] + [r[k] for k in COLUMNS] + [r["LUT%"], r["FF%"], r["FAMILY"]])
 
     for path in [args.json, args.markdown]:
@@ -270,7 +293,7 @@ def main():
         new = not os.path.exists(args.markdown)
         with open(args.markdown, "a") as f:
             if new:
-                header = ["Node"] + ["LUT", "FF", "LUT RAM", "Block RAM", "Carry", "MUXF", "Longest path (cells)",
+                header = ["Node"] + ["LUT", "FF", "LUT RAM", "Block RAM", "Carry", "MUXF", "Logic levels",
                     "LUT % of VU13P", "FF % of VU13P", "Yosys family"]
                 f.write("| " + " | ".join(header) + " |\n|" + "---|"*len(header) + "\n")
             for row in rows:
