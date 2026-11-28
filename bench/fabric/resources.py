@@ -25,7 +25,8 @@ LUTs and 3456000 flip-flops.
 ``--roce-wide 64`` (or 128) synthesizes the RoCE target with the wide data path instead
 (exiom/roce_wide.py: 64 or 128 bytes per cycle, 4 KiB MTU, 16 queue pairs, 16 regions, 1024
 page table entries), its memory port, network beats and fabric pool port being the pins; and the
-ICRC engine alone (``WideICRC``: one of the two in the target). The queue pair and region tables
+ICRC engine alone (``WideICRC``: one of the two in the target), both with the XOR form of the
+CRC (the table form is for simulation). The queue pair and region tables
 and the dirty bits are registers here: hundreds of queue pairs need them in block RAM (a
 synthesis with 256 queue pairs and 4096 entries ran out of the memory of the CI runner).
 """
@@ -95,7 +96,7 @@ class ICRCTop(LiteXModule):
     """The ICRC engine of the wide data path alone."""
     def __init__(self, dw=64):
         self.cd_sys = ClockDomain("sys")
-        self.icrc = icrc = WideICRC(dw)
+        self.icrc = icrc = WideICRC(dw, "xor")
         self.ios = {self.cd_sys.clk, self.cd_sys.rst, icrc.data, icrc.first, icrc.valid, icrc.advance,
             icrc.length, icrc.done, icrc.icrc}
 
@@ -112,7 +113,8 @@ class RoCEWideTop(LiteXModule):
         mem.cmd = stream.Endpoint(wide_cmd_layout(dw, abits))
         mem.rsp = stream.Endpoint(wide_rsp_layout(dw))
         self.roce = roce = FabricRoCEWide(mem, pool, node_id=0, window_bits=window_bits, mac=0x020000e71000,
-            ip=0x0a000001, dw=dw, qps=qps, mrs=mrs, pt_entries=pt_entries, page_bits=21, pmtu=4096)
+            ip=0x0a000001, dw=dw, qps=qps, mrs=mrs, pt_entries=pt_entries, page_bits=21, pmtu=4096,
+            crc_impl="xor")
         self.ios = {self.cd_sys.clk, self.cd_sys.rst}
         for endpoint in [roce.sink, roce.source, pool.sink, pool.source, mem.cmd, mem.rsp, roce.miss]:
             self.ios |= set(endpoint.flatten())

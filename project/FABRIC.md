@@ -456,8 +456,12 @@ status as `FabricRoCE`, so the host channel and the memory tier software drive e
   the end: zero bytes in front, from a start value that these zero bytes bring to the seed (the
   CRC register is linear and a zero byte is an invertible step). The frame length is in the first
   beat (IPv4 total length), so each beat gives at most one beat of CRC input, from it and the beat
-  before at a fixed offset. One beat of CRC is a XOR of table lookups, one table of 256 words per
-  byte position.
+  before at a fixed offset. The engine is three stages: lining up the beat; its data term (the
+  CRC register is linear: after a beat it is the register after `dw` zero bytes XOR a term of the
+  beat alone, a XOR of up to `8*dw` bits per bit); the register, whose only loop is a XOR of its
+  32 bits. Receive sees the beats three cycles after the engine, the ICRC ready at the last beat.
+  XOR trees for synthesis (`crc_impl="xor"`), table lookups for simulation: the same function
+  (`test_fabric_icrc_wide.py` checks both).
 - Processing in two stages. The decision stage checks a packet (queue pair, PSN, R_Key, range,
   pages through the page table: two lookups, a packet spans at most two pages) and updates its
   queue pair: two cycles per packet. The mover moves the lines of the packets, one per cycle,
@@ -469,8 +473,10 @@ status as `FabricRoCE`, so the host channel and the memory tier software drive e
   hardware). A packet at an address that is a multiple of `dw`, with its pages here and resident,
   takes the fast path; pages of other nodes (through the fabric) and addresses that are not
   multiples of `dw` take the word path; pages not resident are misses.
-- Transmit: header and payload lined up in the beats, ICRC at one beat per cycle after the
-  payload; a READ response streams from the transmit lines (a FIFO of 256 lines, the reads
+- Transmit: header and payload lined up in the beats, which go through a FIFO of 8 beats to the
+  network, the ICRC engine taking them as they enter it: the beats with ICRC bytes wait at the
+  output for the ICRC of their frame (with frames back to back the FIFO holds enough beats that
+  they do not); a READ response streams from the transmit lines (a FIFO of 256 lines, the reads
   issued while there is room).
 - DMA (`FabricHost` with `wide_mem` and `wide_host`): a transfer of whole lines to or from the DRAM
   moves one line per cycle, up to `dma_lines` (256) lines in flight: more than a PCIe read takes.
@@ -479,10 +485,10 @@ Measured in simulation (`test_fabric_roce_wide.py`, `test_fabric_host_wide.py`),
 
 | Traffic | Beats per cycle | Payload bytes per cycle |
 |---|---|---|
-| WRITE, 4 KiB packets back to back, 1 MiB, 64-byte beats | 0.996 (no packet dropped) | 62.7 |
-| READ of 256 KiB (64 responses of 4 KiB), 64-byte beats | 1.000 on the network side | 63.0 |
-| WRITE, 256 KiB, 128-byte beats | 0.983 (with the last ACK) | 122.0 |
-| READ of 256 KiB, 128-byte beats | 1.000 | 124.1 |
+| WRITE, 4 KiB packets back to back, 1 MiB, 64-byte beats | 0.995 (no packet dropped) | 62.7 |
+| READ of 256 KiB (64 responses of 4 KiB), 64-byte beats | 0.999 on the network side | 63.0 |
+| WRITE, 256 KiB, 128-byte beats | 0.980 (with the last ACK) | 121.6 |
+| READ of 256 KiB, 128-byte beats | 0.999 | 123.9 |
 | DMA 64 KiB, DRAM to host / host to DRAM (PCIe latency 100 cycles) | 0.98 / 0.91 lines | 63 / 58 |
 
 200 Gb/s is 25 GB/s: 64 bytes per cycle at 390 MHz, or 128 bytes per cycle at 195 MHz. The
