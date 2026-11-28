@@ -491,13 +491,19 @@ class FabricRoCEWide(LiteXModule):
         # Processing: one packet at a time.
         # ---------------------------------
         e = fifo.source
-        cq  = Signal(qp_bits)
-        q   = Signal(qp_bits)
-        qok = Signal()
+        # The checks of the packet that depend on it and the configuration only (queue pair,
+        # region found by its R_Key and its range, lengths) are registers, from the packet at the
+        # head of the queue a cycle before: the decision (DECIDE) uses them.
+        cq    = Signal(qp_bits)
+        q_c   = Signal(qp_bits)
+        q     = Signal(qp_bits)
+        qok_c = Signal()
+        qok   = Signal()
         self.comb += [
-            q.eq(e.dqpn - qpn_base),
-            qok.eq((e.dqpn >= qpn_base) & (e.dqpn < qpn_base + qps) & qp_valid[q]),
+            q_c.eq(e.dqpn - qpn_base),
+            qok_c.eq((e.dqpn >= qpn_base) & (e.dqpn < qpn_base + qps) & qp_valid[q_c]),
         ]
+        self.sync += [q.eq(q_c), qok.eq(qok_c)]
         epsn = Signal(24)
         diff = Signal(24)
         inorder = Signal()
@@ -523,8 +529,9 @@ class FabricRoCEWide(LiteXModule):
             has_reth.eq(w_first | w_only | rd),
             hlen_rx.eq(Mux(has_reth, ROCE_HEADER_RETH, ROCE_HEADER)),
             short.eq(e.length < hlen_rx + 4),
-            pay.eq(e.length - hlen_rx - 4),
         ]
+        self.sync += pay.eq(e.length - hlen_rx - 4)
+        hit_c   = Signal(mr_bits)
         hit     = Signal(mr_bits)
         hits    = Signal(mrs)
         allowed = Signal(mrs)
@@ -532,21 +539,22 @@ class FabricRoCEWide(LiteXModule):
             end = Signal(66, name=f"mr_end{m}")
             self.comb += [
                 end.eq(e.va - mr_va[m] + e.dlen),
-                hits[m].eq(mr_valid[m] & (mr_rkey[m] == e.rkey) & (mr_pd[m] == qp_pd[q])),
+                hits[m].eq(mr_valid[m] & (mr_rkey[m] == e.rkey) & (mr_pd[m] == qp_pd[q_c])),
                 allowed[m].eq((e.va >= mr_va[m]) & (end <= mr_length[m])),
             ]
-        self.comb += If(hits != 0, *[If(hits[m], hit.eq(m)) for m in reversed(range(mrs))])
+        self.comb += If(hits != 0, *[If(hits[m], hit_c.eq(m)) for m in reversed(range(mrs))])
         mr_ok_rd = Signal()
         mr_ok_wr = Signal()
-        self.comb += [
-            mr_ok_rd.eq((e.dlen == 0) | ((hits != 0) & Array(allowed[m] for m in range(mrs))[hit] & mr_access[hit][0])),
-            mr_ok_wr.eq((e.dlen == 0) | ((hits != 0) & Array(allowed[m] for m in range(mrs))[hit] & mr_access[hit][1])),
+        self.sync += [
+            hit.eq(hit_c),
+            mr_ok_rd.eq((e.dlen == 0) | ((hits != 0) & Array(allowed[m] for m in range(mrs))[hit_c] & mr_access[hit_c][0])),
+            mr_ok_wr.eq((e.dlen == 0) | ((hits != 0) & Array(allowed[m] for m in range(mrs))[hit_c] & mr_access[hit_c][1])),
         ]
         aligned = Signal()
-        self.comb += aligned.eq((e.pad == 0) & (pay[:2] == 0) & ~short &
+        self.sync += aligned.eq((e.pad == 0) & ((e.length - hlen_rx)[:2] == 0) & ~short &
             (~has_reth | ((e.va[:2] == 0) & (e.dlen[:2] == 0))))
         npkts = Signal(24)
-        self.comb += npkts.eq(Mux(e.dlen == 0, 1, (e.dlen + pmtu - 1)[pmtu_bits:]))
+        self.sync += npkts.eq(Mux(e.dlen == 0, 1, (e.dlen + pmtu - 1)[pmtu_bits:]))
 
         cnp_timer = Signal(max=cnp_interval + 1)
         cnp_done  = Signal()
@@ -568,7 +576,7 @@ class FabricRoCEWide(LiteXModule):
         rpsn   = Signal(24)
         rfirst = Signal()
 
-        # Page table reads: in IDLE from the packet, in READ-NEXT from the next response, else from
+        # Page table reads: in DECIDE from the packet, in READ-NEXT from the next response, else from
         # ``cva``/``cmr`` (the word path).
         pva  = Signal(64)
         pmr  = Signal(mr_bits)
@@ -685,11 +693,14 @@ class FabricRoCEWide(LiteXModule):
         self.comb += [
             self.idle.eq(fsm.ongoing("IDLE") & ~e.valid & ~obuf.source.valid &
                 ~reduce(or_, [st.valid for st in stages[1:]])),
-            rd_slot.eq(Mux(fsm.ongoing("IDLE"), e.slot, rslot)),
+            rd_slot.eq(Mux(fsm.ongoing("DECIDE"), e.slot, rslot)),
         ]
         sh_c = Signal()
         self.comb += sh_c.eq(has_reth)
         fsm.act("IDLE",
+            If(e.valid, NextState("DECIDE"))
+        )
+        fsm.act("DECIDE",
             # Page table and buffer reads for the packet, used in WRITE-START.
             pva.eq(va_c), pmr.eq(mr_c), plen.eq(pay),
             rd_adr.eq(Mux(sh_c, ROCE_HEADER_RETH >> dbits, ROCE_HEADER >> dbits)),
@@ -792,7 +803,7 @@ class FabricRoCEWide(LiteXModule):
         fsm.act("WRITE-START",
             pva.eq(cva), pmr.eq(cmr), plen.eq(clen),
             rd_adr.eq(rnext),
-            # Page table answers (read in IDLE) and the first buffer beat (rbuf_rd) are here.
+            # Page table answers (read in DECIDE) and the first buffer beat (rbuf_rd) are here.
             jobs.sink.write.eq(1),
             jobs.sink.slot.eq(rslot),
             jobs.sink.rb.eq(rnext),
