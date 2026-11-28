@@ -15,9 +15,9 @@ Requester, Responder with the memory port, copies. The links (transceivers, link
 memory and its controller, and the user logic are not in the node: their signals are the pins of
 the design synthesized.
 
-What it gives: cells after synthesis (LUT, FF, LUT RAM, block RAM, carry) and the longest
-combinational path in cells. What it does not give: timing (no placement, no routing) - the
-longest path only tells where to look. Compare with the device: for example a VU13P has 1728000
+What it gives: cells after synthesis (LUT, FF, LUT RAM, block RAM, carry) and the logic levels
+of the longest path between registers (PATH: LUTs, MUXFs and CARRYs on it). What it does not give:
+timing (no placement, no routing) - the levels only tell where to look. Compare with the device: for example a VU13P has 1728000
 LUTs and 3456000 flip-flops.
 
     ./bench/fabric/resources.py --ports 9 --markdown build/fabric_resources.md
@@ -154,10 +154,43 @@ def parse_stat(stat):
                 results["CELLS"][cell] = int(count)
     return results
 
-def parse_ltp(ltp):
-    """Cells of the longest combinational path (Yosys ltp)."""
-    m = re.search(r"Longest topological path in \S+ \(length=(\d+)\)", ltp)
-    return int(m.group(1)) if m else None
+SEQUENTIAL = re.compile(r"(FD.*|SRL.*|RAM.*|DSP.*|BUFG.*|[IO]BUF.*|\$.*dff.*|\$mem.*)")
+LEVEL      = re.compile(r"(LUT\d|MUXF\d|CARRY\d)")
+OUTPUTS    = {"O", "O5", "O6", "CO", "Q", "Y"}
+
+def parse_levels(netlist):
+    """Logic levels (LUTs, MUXFs, CARRYs) of the longest path from a register, memory or pin to
+    one (the netlist of synth_xilinx as JSON). Yosys ltp -noff counts through the FFs of the
+    Xilinx library, which it does not know as FFs: a path through the whole design."""
+    module = netlist["modules"]["top"]
+    driver, inputs = {}, {}
+    for name, cell in module["cells"].items():
+        if SEQUENTIAL.fullmatch(cell["type"]):
+            continue
+        dirs = cell.get("port_directions", {})
+        def is_out(port):
+            return dirs[port] == "output" if port in dirs else port in OUTPUTS
+        inputs[name] = [b for p, bits in cell["connections"].items() if not is_out(p) for b in bits if isinstance(b, int)]
+        for p, bits in cell["connections"].items():
+            if is_out(p):
+                for b in bits:
+                    if isinstance(b, int):
+                        driver[b] = name
+    depth = {}
+    for root in inputs:
+        stack = [(root, False)]
+        while stack:
+            name, ready = stack.pop()
+            if name in depth:
+                continue
+            preds = {driver[b] for b in inputs[name] if b in driver}
+            if not ready:
+                stack.append((name, True))
+                stack.extend((p, False) for p in preds if p not in depth)
+                continue
+            weight = 1 if LEVEL.fullmatch(module["cells"][name]["type"]) else 0
+            depth[name] = weight + max((depth.get(p, 0) for p in preds), default=0)
+    return max(depth.values(), default=0)
 
 def write_verilog(top, path):
     platform = XilinxPlatform(DEVICE, io=[])
@@ -172,11 +205,11 @@ def synthesize(top, families=("xcup", "xcu", None)):
             # Older Yosys do not know every family: next one.
             option = f"-family {family} " if family else ""
             script = (f"read_verilog {v}; synth_xilinx {option}-top top -flatten; "
-                f"tee -o {tmp}/stat.txt stat; tee -o {tmp}/ltp.txt ltp -noff")
+                f"tee -o {tmp}/stat.txt stat; write_json {tmp}/net.json")
             run = subprocess.run(["yosys", "-q", "-p", script], capture_output=True, text=True)
             if run.returncode == 0:
                 results = parse_stat(open(os.path.join(tmp, "stat.txt")).read())
-                results["PATH"]   = parse_ltp(open(os.path.join(tmp, "ltp.txt")).read())
+                results["PATH"]   = parse_levels(json.load(open(os.path.join(tmp, "net.json"))))
                 results["FAMILY"] = family or "default"
                 return results
             error = run.stderr[-2000:]
