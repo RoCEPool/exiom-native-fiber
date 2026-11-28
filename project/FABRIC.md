@@ -491,6 +491,23 @@ Measured in simulation (`test_fabric_roce_wide.py`, `test_fabric_host_wide.py`),
 | READ of 256 KiB, 128-byte beats | 0.999 | 123.9 |
 | DMA 64 KiB, DRAM to host / host to DRAM (PCIe latency 100 cycles) | 0.98 / 0.91 lines | 63 / 58 |
 
+Synthesis estimate (Yosys 0.9 in CI, `bench/fabric/resources.py --roce-wide`, VU13P; 16 queue
+pairs, 16 regions, 1024 page-table entries; logic levels: LUTs, MUXFs and carries on the longest
+path between registers):
+
+| Configuration | LUT | FF | LUT RAM | Block RAM | Logic levels | LUT % of VU13P |
+|---|---|---|---|---|---|---|
+| ICRC engine, 64-byte beats | 6991 | 1211 | 0 | 0 | 10 | 0.4 |
+| RoCE target, 64-byte beats | 35282 | 13226 | 2854 | 59 | 23 | 2.2 |
+| ICRC engine, 128-byte beats | 13455 | 2233 | 0 | 0 | 12 | 0.8 |
+| RoCE target, 128-byte beats | 54237 | 16927 | 4134 | 122 | 25 | 3.4 |
+
+The longest path of the target is in the decision stage: the R_Key of the packet compared with
+those of the regions, the region found, its range checked, then the page table address or the
+memory command. This Yosys maps no carry chains for this family (adders and comparators as LUTs),
+so paths with arithmetic count more levels than on the device; the clock is Vivado's to tell.
+Next step for the clock: the region match and range checks a cycle ahead of the decision.
+
 200 Gb/s is 25 GB/s: 64 bytes per cycle at 390 MHz, or 128 bytes per cycle at 195 MHz. The
 clock reached is the implementation's (Vivado); the simulation gives bytes per cycle. The fast
 path needs the page here: pages of other memory servers go through the fabric, whose links carry
