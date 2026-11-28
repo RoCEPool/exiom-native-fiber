@@ -206,12 +206,17 @@ def parse_levels(netlist):
     while name:
         path.append(name)
         name = worst.get(name)
-    nets = []
-    for cell in reversed(path):
-        for p, bits in module["cells"][cell]["connections"].items():
-            for b in bits:
-                if isinstance(b, int) and driver.get(b) == cell and b in names and names[b] not in nets:
-                    nets.append(names[b])
+    # From: the registers or pins feeding its first cell; to: the registers or pins it feeds.
+    first = path[-1]
+    nets  = ["from " + names[b] for b in inputs[first] if b not in driver and b in names]
+    outs  = {b for p, bits in module["cells"][end]["connections"].items() for b in bits if driver.get(b) == end}
+    for cell in module["cells"].values():
+        if SEQUENTIAL.fullmatch(cell["type"]):
+            dirs = cell.get("port_directions", {})
+            ins  = {b for p, bits in cell["connections"].items() if dirs.get(p, "input" if p not in OUTPUTS else "output") == "input" for b in bits}
+            if ins & outs:
+                nets += ["to " + names[b] for p, bits in cell["connections"].items() if p in OUTPUTS for b in bits if b in names]
+    nets += ["to " + names[b] for b in outs if b in names and any(b in pb["bits"] for pb in module.get("ports", {}).values())]
     return depth[end], nets
 
 def write_verilog(top, path):
