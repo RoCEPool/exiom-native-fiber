@@ -23,8 +23,11 @@ LUTs and 3456000 flip-flops.
     ./bench/fabric/resources.py --ports 9 --markdown build/fabric_resources.md
 
 ``--roce-wide 64`` (or 128) synthesizes the RoCE target with the wide data path instead
-(exiom/roce_wide.py: 64 or 128 bytes per cycle, 4 KiB MTU, 256 queue pairs... as given), its
-memory port, network beats and fabric pool port being the pins.
+(exiom/roce_wide.py: 64 or 128 bytes per cycle, 4 KiB MTU, 16 queue pairs, 16 regions, 1024
+page table entries), its memory port, network beats and fabric pool port being the pins; and the
+ICRC engine alone (``WideICRC``: one of the two in the target). The queue pair and region tables
+and the dirty bits are registers here: hundreds of queue pairs need them in block RAM (a
+synthesis with 256 queue pairs and 4096 entries ran out of the memory of the CI runner).
 """
 
 import os
@@ -88,9 +91,17 @@ class FabricNodeTop(LiteXModule):
         if not pipelined:
             self.ios |= set(node.responder.mem.flatten())
 
+class ICRCTop(LiteXModule):
+    """The ICRC engine of the wide data path alone."""
+    def __init__(self, dw=64):
+        self.cd_sys = ClockDomain("sys")
+        self.icrc = icrc = WideICRC(dw)
+        self.ios = {self.cd_sys.clk, self.cd_sys.rst, icrc.data, icrc.first, icrc.valid, icrc.advance,
+            icrc.length, icrc.done, icrc.icrc}
+
 class RoCEWideTop(LiteXModule):
     """The wide RoCE target alone: network beats, DRAM port, pool port and status as pins."""
-    def __init__(self, dw=64, qps=256, mrs=64, pt_entries=4096, window_bits=32):
+    def __init__(self, dw=64, qps=16, mrs=16, pt_entries=1024, window_bits=32):
         lines  = 1 << 20
         abits  = 20
         self.cd_sys = ClockDomain("sys")
@@ -192,7 +203,8 @@ def main():
     rows    = []
     configurations = []
     if args.roce_wide:
-        configurations.append((f"RoCE target, {args.roce_wide}-byte beats, 256 QPs", lambda: RoCEWideTop(dw=args.roce_wide)))
+        configurations.append((f"ICRC engine, {args.roce_wide}-byte beats", lambda: ICRCTop(dw=args.roce_wide)))
+        configurations.append((f"RoCE target, {args.roce_wide}-byte beats, 16 QPs", lambda: RoCEWideTop(dw=args.roce_wide)))
     else:
         for ports in [int(p) for p in args.ports.split(",")]:
             for link_width in [int(w) for w in args.link_width.split(",")]:
