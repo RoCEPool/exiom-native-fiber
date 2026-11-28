@@ -1,0 +1,244 @@
+#
+# This file is part of exiom-native-fiber.
+#
+# Copyright (c) 2026 RoCEPool
+# SPDX-License-Identifier: Apache-2.0
+
+"""
+Wide data path blocks: frames as beats of ``dw`` bytes, the ICRC of RoCEv2 at one beat per cycle,
+and a wide memory port (the DRAM of the memory server, lines of ``dw`` bytes).
+
+Beats: ``data`` holds bytes ``[dw*t, dw*t + dw)`` of the frame in beat ``t``, byte ``k`` of the
+beat in ``data[8*k:8*k + 8]``; ``last`` marks the last beat, ``bytes`` its number of bytes
+(1..dw; ignored on the other beats).
+
+ICRC (``WideICRC``). The CRC covers the frame from byte 14 to the ICRC (length ``L``, a multiple
+of 4 bytes for every RoCEv2 packet over IPv4: headers of 54, 58 or 70 bytes, payloads of whole
+words, ICRC of 4), with masked fields and 8 bytes 0xff in front. At one beat per cycle the bytes
+of the CRC do not line up with the beats; the engine lines them up from the end instead: it
+processes ``q`` zero bytes then the ``L`` bytes, ``q`` such that ``q + L`` is a multiple of
+``dw``, from a start value that ``q`` zero bytes bring to the usual one (the CRC register is
+linear, and a zero byte is an invertible step). The frame length is known from the first beat
+(IPv4 total length), so is ``q``; each beat then gives at most one full beat of CRC input,
+taken from it and the beat before at a fixed offset for the frame, and the last one ends where
+the ICRC starts. The CRC of a beat is a XOR of table lookups (one table of 256 words per byte
+position): a cost in LUTs or block RAM, one cycle, any width.
+"""
+
+from migen import *
+
+from litex.gen import *
+
+from litex.soc.interconnect import stream
+
+from exiom.roce import ROCE_ICRC_SEED, ROCE_ICRC_MASKED, crc32_update
+
+# Beats -------------------------------------------------------------------------------------------
+
+def beat_layout(dw):
+    return [("data", 8*dw), ("bytes", bits_for(dw))]
+
+def frame_beats(frame, dw):
+    """Beats (data, last, bytes) of the bytes of a frame (tests, models)."""
+    beats = []
+    for i in range(0, len(frame), dw):
+        chunk = bytes(frame[i:i + dw])
+        beats.append((int.from_bytes(chunk.ljust(dw, b"\0"), "little"), i + dw >= len(frame), len(chunk)))
+    return beats
+
+# CRC tables --------------------------------------------------------------------------------------
+
+def _zero(crc, n):
+    for _ in range(n):
+        crc = crc32_update(crc, 0)
+    return crc
+
+def _solve(columns, target):
+    """x with sum(x_i * columns[i]) == target over GF(2) (32 columns of 32 bits)."""
+    rows = [(columns[i], 1 << i) for i in range(32)]
+    basis = {}
+    for value, combo in rows:
+        for bit in reversed(range(32)):
+            if not (value >> bit) & 1:
+                continue
+            if bit in basis:
+                value ^= basis[bit][0]
+                combo ^= basis[bit][1]
+            else:
+                basis[bit] = (value, combo)
+                break
+    assert len(basis) == 32, "Not invertible."
+    x, value = 0, target
+    for bit in reversed(range(32)):
+        if (value >> bit) & 1:
+            value ^= basis[bit][0]
+            x ^= basis[bit][1]
+    assert value == 0
+    return x
+
+def icrc_start(q):
+    """Start value of the CRC register that ``q`` zero bytes bring to the ICRC seed."""
+    columns = [_zero(1 << i, q) for i in range(32)]
+    return _solve(columns, ROCE_ICRC_SEED)
+
+def crc_tables(dw):
+    """Tables of one CRC step over ``dw`` bytes: (register byte tables, data byte tables)."""
+    state = [[_zero(v << (8*k), dw) for v in range(256)] for k in range(4)]
+    data  = [[_zero(crc32_update(0, b), dw - 1 - i) for b in range(256)] for i in range(dw)]
+    return state, data
+
+def crc_beat(crc, beat, tables):
+    """Expression of the CRC register after the ``dw`` bytes of ``beat``."""
+    state, data = tables
+    terms = [Array(Constant(x, 32) for x in t)[crc[8*k:8*k + 8]] for k, t in enumerate(state)]
+    terms += [Array(Constant(x, 32) for x in t)[beat[8*i:8*i + 8]] for i, t in enumerate(data)]
+    expr = terms[0]
+    for t in terms[1:]:
+        expr = expr ^ t
+    return expr
+
+# ICRC --------------------------------------------------------------------------------------------
+
+class WideICRC(LiteXModule):
+    """ICRC of frames given one beat per cycle: ``valid`` (the outputs are for this beat), then
+    ``advance`` (the beat is taken: by default ``valid``); ``first`` on the first beat with the
+    frame ``length`` (bytes). ``icrc``: the ICRC (as sent: least significant byte first) once
+    ``done`` (the beat where the covered bytes end) or after it, until the next frame."""
+    def __init__(self, dw=64):
+        assert dw in (64, 128)
+        self.data    = data    = Signal(8*dw)
+        self.first   = first   = Signal()
+        self.valid   = valid   = Signal()
+        self.advance = advance = Signal()
+        self.length = length = Signal(16)
+        self.done   = done   = Signal()
+        self.icrc   = icrc   = Signal(32)
+
+        # # #
+
+        tables = crc_tables(dw)
+        dbits  = log2_int(dw)
+
+        # Zero bytes in front: q = -(length - 18) mod dw; the CRC input starts at frame byte
+        # s = 14 - q (before the frame: zeros), so it is late by one beat when s > 0.
+        q_now  = Signal(dbits)
+        q      = Signal(dbits)
+        n_now  = Signal(16 - dbits) # CRC beats.
+        n      = Signal(16 - dbits)
+        self.comb += [
+            q_now.eq(-(length - 18)),
+            n_now.eq((length - 18 + q_now) >> dbits),
+        ]
+        qc  = Signal(dbits)
+        nc  = Signal(16 - dbits)
+        self.comb += [
+            qc.eq(Mux(first, q_now, q)),
+            nc.eq(Mux(first, n_now, n)),
+        ]
+        late = Signal()
+        self.comb += late.eq(qc < 14)
+
+        # Beat with the masked fields (first beat): bytes before the IP header are zeros (they
+        # are the zeros in front), masked fields 0xff.
+        masked = Signal(8*dw)
+        mask_bytes = []
+        for k in range(dw):
+            if k < 14:
+                mask_bytes.append(Constant(0, 8))
+            elif k in ROCE_ICRC_MASKED:
+                mask_bytes.append(Constant(0xff, 8))
+            else:
+                mask_bytes.append(data[8*k:8*k + 8])
+        self.comb += masked.eq(Mux(first, Cat(*mask_bytes), data))
+
+        prev   = Signal(8*dw)
+        window = Signal(16*dw)
+        self.comb += window.eq(Cat(Mux(first, 0, prev), masked))
+
+        # CRC input of this beat: dw bytes of the window from offset o (2 mod 4).
+        o_late  = Signal(dbits + 1)
+        o_now   = Signal(dbits + 1)
+        o       = Signal(dbits + 1)
+        self.comb += [
+            o_late.eq(14 - qc),
+            o_now.eq(dw + 14 - qc),
+            o.eq(Mux(late, o_late, o_now)),
+        ]
+        piece = Signal(8*dw)
+        self.comb += Case(o, {k: piece.eq(window[8*k:8*k + 8*dw]) for k in range(2, dw, 4)})
+
+        t   = Signal(16 - dbits)
+        j   = Signal(16 - dbits)
+        tc  = Signal(16 - dbits)
+        jc  = Signal(16 - dbits)
+        crc = Signal(32)
+        self.comb += [
+            tc.eq(Mux(first, 0, t)),
+            jc.eq(Mux(first, 0, j)),
+        ]
+        emit = Signal()
+        self.comb += emit.eq(valid & (~late | (tc != 0)) & (jc < nc))
+
+        start = Signal(32)
+        self.comb += Case(qc, {k: start.eq(icrc_start(k)) for k in range(0, dw, 4)})
+        base = Signal(32)
+        nxt  = Signal(32)
+        self.comb += [
+            base.eq(Mux(jc == 0, start, crc)),
+            nxt.eq(crc_beat(base, piece, tables)),
+            done.eq(emit & (jc == nc - 1)),
+            icrc.eq(Mux(done, nxt, crc) ^ 0xffffffff),
+        ]
+        self.sync += If(advance,
+            prev.eq(masked),
+            t.eq(tc + 1),
+            If(first, q.eq(q_now), n.eq(n_now)),
+            j.eq(jc + emit),
+            If(emit, crc.eq(nxt)),
+        )
+
+# Wide Memory -------------------------------------------------------------------------------------
+
+def wide_cmd_layout(dw, abits):
+    return [("adr", abits), ("we", 1), ("data", 8*dw), ("be", dw)]
+
+def wide_rsp_layout(dw):
+    return [("data", 8*dw)]
+
+class WideMemory(LiteXModule):
+    """Lines of ``dw`` bytes, ``ports`` independent ports (the ports of a DRAM controller): each
+    takes one command per cycle; reads are answered in order ``latency`` cycles later (``rsp``
+    is not held back: a port reads only what it can take). ``mem``: the lines."""
+    def __init__(self, lines, dw=64, ports=2, latency=16):
+        abits = log2_int(lines, need_pow2=False) if lines > 1 else 1
+        self.dw    = dw
+        self.lines = lines
+        self.mem   = mem = Memory(8*dw, lines)
+        self.specials += mem
+        self.ports = []
+        for i in range(ports):
+            port = Record([])
+            port.cmd = cmd = stream.Endpoint(wide_cmd_layout(dw, abits))
+            port.rsp = rsp = stream.Endpoint(wide_rsp_layout(dw))
+            self.ports.append(port)
+            p = mem.get_port(write_capable=True, we_granularity=8)
+            self.specials += p
+            self.comb += [
+                cmd.ready.eq(1),
+                p.adr.eq(cmd.adr),
+                p.dat_w.eq(cmd.data),
+                p.we.eq(Mux(cmd.valid & cmd.we, cmd.be, 0)),
+            ]
+            # Read answers: the data of a read is there the next cycle (``was``), then through
+            # ``latency - 1`` registers.
+            was = Signal()
+            self.sync += was.eq(cmd.valid & ~cmd.we)
+            v, d = was, p.dat_r
+            for k in range(latency - 1):
+                nv, nd = Signal(name=f"rd_valid{i}_{k}"), Signal(8*dw, name=f"rd_data{i}_{k}")
+                self.sync += [nv.eq(v), nd.eq(d)]
+                v, d = nv, nd
+            self.comb += [
+                rsp.valid.eq(v),
+                rsp.data.eq(d),
+            ]
