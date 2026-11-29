@@ -456,10 +456,11 @@ status as `FabricRoCE`, so the host channel and the memory tier software drive e
   the end: zero bytes in front, from a start value that these zero bytes bring to the seed (the
   CRC register is linear and a zero byte is an invertible step). The frame length is in the first
   beat (IPv4 total length), so each beat gives at most one beat of CRC input, from it and the beat
-  before at a fixed offset. The engine is three stages: lining up the beat; its data term (the
+  before at a fixed offset. The engine is five stages: the beat taken and where its CRC input is; lining it up; its data term,
+  in two (the
   CRC register is linear: after a beat it is the register after `dw` zero bytes XOR a term of the
   beat alone, a XOR of up to `8*dw` bits per bit); the register, whose only loop is a XOR of its
-  32 bits. Receive sees the beats three cycles after the engine, the ICRC ready at the last beat.
+  32 bits. Receive sees the beats five cycles after the engine, the ICRC ready at the last beat.
   XOR trees for synthesis (`crc_impl="xor"`), table lookups for simulation: the same function
   (`test_fabric_icrc_wide.py` checks both).
 - Processing in two stages. The decision stage checks a packet (queue pair, PSN, R_Key, range,
@@ -497,16 +498,20 @@ path between registers):
 
 | Configuration | LUT | FF | LUT RAM | Block RAM | Logic levels | LUT % of VU13P |
 |---|---|---|---|---|---|---|
-| ICRC engine, 64-byte beats | 6991 | 1211 | 0 | 0 | 10 | 0.4 |
-| RoCE target, 64-byte beats | 35282 | 13226 | 2854 | 59 | 23 | 2.2 |
-| ICRC engine, 128-byte beats | 13455 | 2233 | 0 | 0 | 12 | 0.8 |
-| RoCE target, 128-byte beats | 54237 | 16927 | 4134 | 122 | 25 | 3.4 |
+| ICRC engine, 64-byte beats | 6509 | 2018 | 0 | 0 | 6 | 0.4 |
+| RoCE target, 64-byte beats | 36929 | 16483 | 2854 | 59 | 12 | 2.3 |
+| ICRC engine, 128-byte beats | 14437 | 3787 | 0 | 0 | 7 | 0.8 |
+| RoCE target, 128-byte beats | 54549 | 22190 | 4134 | 122 | 12 | 3.5 |
 
-The longest path of the target is in the decision stage: the R_Key of the packet compared with
-those of the regions, the region found, its range checked, then the page table address or the
-memory command. This Yosys maps no carry chains for this family (adders and comparators as LUTs),
-so paths with arithmetic count more levels than on the device; the clock is Vivado's to tell.
-Next step for the clock: the region match and range checks a cycle ahead of the decision.
+From 23 and 25 levels before the pipelining for the clock: the checks of a packet against its
+queue pair and the regions as registers before the decision (IDLE, CHECK, DECIDE: two cycles
+more per packet, a 4 KiB packet being 64 or 32 beats); the length checks, the received ICRC and
+the header checks of the receive path taken on the beats before they reach it; the ICRC engine in
+five stages; the page table read of a write from the registers of the decision (WRITE-ADDR); the
+slots given back counted a cycle later. The longest paths left are address arithmetic (offset in
+the region, page table entry) and the state of a queue pair. This Yosys maps no carry chains for
+this family (adders and comparators as LUTs), so paths with arithmetic count more levels than on
+the device; the clock is Vivado's to tell.
 
 200 Gb/s is 25 GB/s: 64 bytes per cycle at 390 MHz, or 128 bytes per cycle at 195 MHz. The
 clock reached is the implementation's (Vivado); the simulation gives bytes per cycle. The fast

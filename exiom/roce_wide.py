@@ -206,35 +206,54 @@ class FabricRoCEWide(LiteXModule):
         self.submodules += rx_icrc
         t_in    = Signal(16 - dbits)
         flen_in = Signal(16)
+        first_in = Signal(reset=1)
         self.comb += [
             rx_icrc.data.eq(sink.data),
-            rx_icrc.first.eq(t_in == 0),
+            rx_icrc.first.eq(first_in),
             rx_icrc.valid.eq(sink.valid),
             rx_icrc.advance.eq(sink.valid),
-            rx_icrc.length.eq(Mux(t_in == 0, 14 + Cat(sink.data[8*17:8*18], sink.data[8*16:8*17]), flen_in)),
+            rx_icrc.length.eq(Mux(first_in, 14 + Cat(sink.data[8*17:8*18], sink.data[8*16:8*17]), flen_in)),
         ]
         self.sync += If(sink.valid,
             t_in.eq(Mux(sink.last, 0, t_in + 1)),
-            If(t_in == 0, flen_in.eq(rx_icrc.length)),
+            first_in.eq(sink.last),
+            If(first_in, flen_in.eq(rx_icrc.length)),
         )
-        stages = [sink] + [stream.Endpoint(beat_layout(dw)) for _ in range(WideICRC.LATENCY)]
+        # Length checks on the incoming beats too, given with the beats: the frame has the length
+        # its IP header says, at least the headers and the ICRC (lenok), fits in a slot (fitok).
+        # And where the received ICRC is (ioff: from the start of the beat before).
+        rx_beat = beat_layout(dw) + [("lenok", 1), ("fitok", 1), ("ioff", dbits + 2)]
+        head = stream.Endpoint(rx_beat)
+        self.comb += [
+            head.valid.eq(sink.valid), head.data.eq(sink.data), head.last.eq(sink.last), head.bytes.eq(sink.bytes),
+            head.lenok.eq((((t_in << dbits) + sink.bytes) == rx_icrc.length) & (rx_icrc.length >= ROCE_HEADER + 4)),
+            head.fitok.eq(rx_icrc.length <= slot_beats*dw),
+            head.ioff.eq(rx_icrc.length - 4 - (t_in << dbits) + dw),
+        ]
+        stages = [head] + [stream.Endpoint(rx_beat) for _ in range(WideICRC.LATENCY)]
         for i in range(WideICRC.LATENCY):
             self.sync += [stages[i + 1].valid.eq(stages[i].valid), stages[i + 1].data.eq(stages[i].data),
-                stages[i + 1].last.eq(stages[i].last), stages[i + 1].bytes.eq(stages[i].bytes)]
+                stages[i + 1].last.eq(stages[i].last), stages[i + 1].bytes.eq(stages[i].bytes),
+                stages[i + 1].lenok.eq(stages[i].lenok), stages[i + 1].fitok.eq(stages[i].fitok),
+                stages[i + 1].ioff.eq(stages[i].ioff)]
         rxd = stages[-1]
 
         used      = Signal(max=slots + 1)       # Slots holding a frame not done with.
         accept    = Signal()
         release_d = Signal()                    # A slot given back by the processing.
         release_m = Signal()                    # A slot given back by the mover.
-        self.sync += used.eq(used + accept - release_d - release_m)
+        # Slots given back count a cycle later (taking a slot waits that cycle more at most).
+        released = Signal(2)
+        self.sync += [
+            released.eq(release_d + release_m),
+            used.eq(used + accept - released),
+        ]
         t      = Signal(16 - dbits)             # Beat in the frame.
         first  = Signal()
         hdr    = Signal(8*2*dw)                 # The first two beats (headers).
         wslot  = Signal(slot_bits)
         taking = Signal()
         take   = Signal()
-        prev_raw = Signal(8*dw)
         flen   = Signal(16)                     # Length the IP header gives.
         flen_now = Signal(16)
         self.comb += [
@@ -255,22 +274,33 @@ class FabricRoCEWide(LiteXModule):
             return Cat(*[hdr_now[8*(first_byte + length - 1 - i):8*(first_byte + length - i)] for i in range(length)])
 
         # ICRC received: 4 bytes at N - 4, in this beat or across the last two.
+        # Taken a stage before, a register with the beat here.
+        pre       = stages[-2]
+        pre_prev  = Signal(8*dw)
         rx_window = Signal(16*dw)
-        rx_off    = Signal(dbits + 2)
+        icrc_cut  = Signal(32)
         icrc_rx   = Signal(32)
         self.comb += [
-            rx_window.eq(Cat(prev_raw, rxd.data)),
-            rx_off.eq(flen_now - 4 - (t << dbits) + dw),
-            Case(rx_off, {k: icrc_rx.eq(rx_window[8*k:8*k + 32]) for k in range(dw - 2, 2*dw - 4, 4)}),
+            rx_window.eq(Cat(pre_prev, pre.data)),
+            Case(pre.ioff, {k: icrc_cut.eq(rx_window[8*k:8*k + 32]) for k in range(dw - 2, 2*dw - 4, 4)}),
         ]
-        received = Signal(16)
-        self.comb += received.eq((t << dbits) + rxd.bytes)
+        self.sync += If(pre.valid, pre_prev.eq(pre.data), icrc_rx.eq(icrc_cut))
+
+        # Addresses and ports (in the first beat), checked a stage before too.
+        pre_t  = Signal()   # Not the first beat.
+        hdr_ok = Signal()
+        def pbe(first_byte, length):
+            return Cat(*[pre.data[8*(first_byte + length - 1 - i):8*(first_byte + length - i)] for i in range(length)])
+        self.sync += If(pre.valid,
+            pre_t.eq(~pre.last),
+            If(~pre_t, hdr_ok.eq(
+                (pbe(0, 6) == mac) & (pbe(12, 2) == 0x0800) & (pbe(14, 1) == 0x45) & (pbe(23, 1) == 17) &
+                (pbe(30, 4) == ip) & (pbe(36, 2) == ROCE_PORT)))
+        )
 
         mine = Signal()
         self.comb += mine.eq(
-            (be(0, 6) == mac) & (be(12, 2) == 0x0800) & (be(14, 1) == 0x45) & (be(23, 1) == 17) &
-            (be(30, 4) == ip) & (be(36, 2) == ROCE_PORT) &
-            (received == flen_now) & (received >= ROCE_HEADER + 4))
+            hdr_ok & rxd.lenok)
         fits = Signal()
         self.comb += fits.eq(t < slot_beats)
         icrc_ok = Signal()
@@ -291,17 +321,16 @@ class FabricRoCEWide(LiteXModule):
             fifo.sink.rkey.eq(be(62, 4)),
             fifo.sink.dlen.eq(be(66, 4)),
             fifo.sink.ce.eq(hdr_now[8*15:8*15 + 2] == 0b11),
-            fifo.sink.valid.eq(rxd.valid & rxd.last & mine & icrc_ok & take & (received <= slot_beats*dw)),
+            fifo.sink.valid.eq(rxd.valid & rxd.last & mine & icrc_ok & take & rxd.fitok),
             accept.eq(fifo.sink.valid),
         ]
         self.sync += If(rxd.valid,
-            prev_raw.eq(rxd.data),
             If(t == 0, hdr[:8*dw].eq(rxd.data), flen.eq(flen_now), taking.eq(fifo.sink.ready & (used < slots))),
             If(t == 1, hdr[8*dw:].eq(rxd.data)),
             t.eq(t + 1),
             If(rxd.last,
                 t.eq(0),
-                If(~mine | (received > slot_beats*dw),
+                If(~mine | ~rxd.fitok,
                     ignored.eq(ignored + 1)
                 ).Elif(~icrc_ok,
                     icrc_errors.eq(icrc_errors + 1)
@@ -491,13 +520,20 @@ class FabricRoCEWide(LiteXModule):
         # Processing: one packet at a time.
         # ---------------------------------
         e = fifo.source
-        cq  = Signal(qp_bits)
-        q   = Signal(qp_bits)
-        qok = Signal()
+        # The checks of the packet that depend on it and the configuration only (queue pair,
+        # region found by its R_Key and its range, lengths) are registers, from the packet at the
+        # head of the queue one or two cycles before: the decision (DECIDE, after IDLE and CHECK)
+        # uses them.
+        cq    = Signal(qp_bits)
+        q_c   = Signal(qp_bits)
+        q     = Signal(qp_bits)
+        qok_c = Signal()
+        qok   = Signal()
         self.comb += [
-            q.eq(e.dqpn - qpn_base),
-            qok.eq((e.dqpn >= qpn_base) & (e.dqpn < qpn_base + qps) & qp_valid[q]),
+            q_c.eq(e.dqpn - qpn_base),
+            qok_c.eq((e.dqpn >= qpn_base) & (e.dqpn < qpn_base + qps) & qp_valid[q_c]),
         ]
+        self.sync += [q.eq(q_c), qok.eq(qok_c)]
         epsn = Signal(24)
         diff = Signal(24)
         inorder = Signal()
@@ -505,6 +541,10 @@ class FabricRoCEWide(LiteXModule):
         self.comb += [
             epsn.eq(qp_epsn[q]),
             diff.eq(e.psn - epsn),
+        ]
+        # Registers too: the queue pair state is the one the decision sees (packets go through
+        # IDLE and CHECK before DECIDE, the decision of the packet before being over).
+        self.sync += [
             inorder.eq(diff == 0),
             dup.eq(diff[23]),
         ]
@@ -523,19 +563,26 @@ class FabricRoCEWide(LiteXModule):
             has_reth.eq(w_first | w_only | rd),
             hlen_rx.eq(Mux(has_reth, ROCE_HEADER_RETH, ROCE_HEADER)),
             short.eq(e.length < hlen_rx + 4),
-            pay.eq(e.length - hlen_rx - 4),
         ]
+        self.sync += pay.eq(e.length - hlen_rx - 4)
+        # Regions, in two cycles: the R_Key and protection domain matches and the range bounds,
+        # then the range checks and the region found (the first one matching).
         hit     = Signal(mr_bits)
         hits    = Signal(mrs)
+        hits_r  = Signal(mrs)
         allowed = Signal(mrs)
         for m in range(mrs):
+            ge  = Signal(name=f"mr_ge{m}")
             end = Signal(66, name=f"mr_end{m}")
-            self.comb += [
+            self.sync += [
+                hits_r[m].eq(mr_valid[m] & (mr_rkey[m] == e.rkey) & (mr_pd[m] == qp_pd[q_c])),
+                ge.eq(e.va >= mr_va[m]),
                 end.eq(e.va - mr_va[m] + e.dlen),
-                hits[m].eq(mr_valid[m] & (mr_rkey[m] == e.rkey) & (mr_pd[m] == qp_pd[q])),
-                allowed[m].eq((e.va >= mr_va[m]) & (end <= mr_length[m])),
+                allowed[m].eq(ge & (end <= mr_length[m])),
             ]
-        self.comb += If(hits != 0, *[If(hits[m], hit.eq(m)) for m in reversed(range(mrs))])
+        hit_c = Signal(mr_bits)
+        self.comb += If(hits_r != 0, *[If(hits_r[m], hit_c.eq(m)) for m in reversed(range(mrs))])
+        self.sync += [hits.eq(hits_r), hit.eq(hit_c)]
         mr_ok_rd = Signal()
         mr_ok_wr = Signal()
         self.comb += [
@@ -543,10 +590,25 @@ class FabricRoCEWide(LiteXModule):
             mr_ok_wr.eq((e.dlen == 0) | ((hits != 0) & Array(allowed[m] for m in range(mrs))[hit] & mr_access[hit][1])),
         ]
         aligned = Signal()
-        self.comb += aligned.eq((e.pad == 0) & (pay[:2] == 0) & ~short &
+        self.sync += aligned.eq((e.pad == 0) & ((e.length - hlen_rx)[:2] == 0) & ~short &
             (~has_reth | ((e.va[:2] == 0) & (e.dlen[:2] == 0))))
         npkts = Signal(24)
-        self.comb += npkts.eq(Mux(e.dlen == 0, 1, (e.dlen + pmtu - 1)[pmtu_bits:]))
+        self.sync += npkts.eq(Mux(e.dlen == 0, 1, (e.dlen + pmtu - 1)[pmtu_bits:]))
+
+        bad_first = Signal()   # WRITE FIRST / ONLY invalid.
+        bad_next  = Signal()   # WRITE MIDDLE / LAST invalid.
+        psn1      = Signal(24)
+        psnn      = Signal(24)
+        self.sync += [
+            bad_first.eq(~aligned | qp_wact[q] |
+                (w_first & ((pay != pmtu) | (e.dlen <= pmtu))) |
+                (w_only & (pay != e.dlen))),
+            bad_next.eq(~aligned | ~qp_wact[q] |
+                (w_middle & ((pay != pmtu) | (qp_wleft[q] <= pmtu))) |
+                (w_last & ((pay != qp_wleft[q]) | (pay == 0)))),
+            psn1.eq(e.psn + 1),
+            psnn.eq(e.psn + npkts),
+        ]
 
         cnp_timer = Signal(max=cnp_interval + 1)
         cnp_done  = Signal()
@@ -568,17 +630,11 @@ class FabricRoCEWide(LiteXModule):
         rpsn   = Signal(24)
         rfirst = Signal()
 
-        # Page table reads: in IDLE from the packet, in READ-NEXT from the next response, else from
+        # Page table reads: in WRITE-ADDR for the packet, in READ-NEXT from the next response, else from
         # ``cva``/``cmr`` (the word path).
         pva  = Signal(64)
         pmr  = Signal(mr_bits)
         plen = Signal(16)
-        va_c = Signal(64)
-        mr_c = Signal(mr_bits)
-        self.comb += [
-            va_c.eq(Mux(w_middle | w_last, qp_wva[q], e.va)),
-            mr_c.eq(Mux(w_middle | w_last, qp_wmr[q], hit)),
-        ]
         offa = Signal(64)
         offb = Signal(64)
         ea   = Signal(16)
@@ -634,7 +690,7 @@ class FabricRoCEWide(LiteXModule):
         # End of a write packet: its queue pair (the data is placed, or is being placed by the mover).
         def write_book():
             return [
-                NextValue(qp_epsn[cq], e.psn + 1),
+                NextValue(qp_epsn[cq], psn1),
                 If(w_first | w_middle,
                     NextValue(qp_wact[cq], 1),
                     NextValue(qp_wva[cq], cva + clen),
@@ -685,14 +741,15 @@ class FabricRoCEWide(LiteXModule):
         self.comb += [
             self.idle.eq(fsm.ongoing("IDLE") & ~e.valid & ~obuf.source.valid &
                 ~reduce(or_, [st.valid for st in stages[1:]])),
-            rd_slot.eq(Mux(fsm.ongoing("IDLE"), e.slot, rslot)),
+            rd_slot.eq(rslot),
         ]
-        sh_c = Signal()
-        self.comb += sh_c.eq(has_reth)
         fsm.act("IDLE",
-            # Page table and buffer reads for the packet, used in WRITE-START.
-            pva.eq(va_c), pmr.eq(mr_c), plen.eq(pay),
-            rd_adr.eq(Mux(sh_c, ROCE_HEADER_RETH >> dbits, ROCE_HEADER >> dbits)),
+            If(e.valid, NextState("CHECK"))
+        )
+        fsm.act("CHECK",
+            NextState("DECIDE")
+        )
+        fsm.act("DECIDE",
             If(e.valid,
                 NextValue(cq, q),
                 NextValue(rslot, e.slot),
@@ -726,40 +783,36 @@ class FabricRoCEWide(LiteXModule):
                     NextValue(qp_nak[q], 0),
                     If(rd,
                         If(~aligned | (pay != 0),
-                            *fatal(ROCE_NAK_INVALID, e.psn, e.psn + npkts, q)
+                            *fatal(ROCE_NAK_INVALID, e.psn, psnn, q)
                         ).Elif(~mr_ok_rd,
-                            *fatal(ROCE_NAK_ACCESS, e.psn, e.psn + npkts, q)
+                            *fatal(ROCE_NAK_ACCESS, e.psn, psnn, q)
                         ).Else(
                             NextValue(qp_msn[q], qp_msn[q] + 1),
-                            NextValue(qp_epsn[q], e.psn + npkts),
+                            NextValue(qp_epsn[q], psnn),
                             NextState("READ-START")
                         )
                     ).Elif(w_first | w_only,
-                        If(~aligned | qp_wact[q] |
-                           (w_first & ((pay != pmtu) | (e.dlen <= pmtu))) |
-                           (w_only & (pay != e.dlen)),
-                            *fatal(ROCE_NAK_INVALID, e.psn, e.psn + 1, q)
+                        If(bad_first,
+                            *fatal(ROCE_NAK_INVALID, e.psn, psn1, q)
                         ).Elif(~mr_ok_wr,
-                            *fatal(ROCE_NAK_ACCESS, e.psn, e.psn + 1, q)
+                            *fatal(ROCE_NAK_ACCESS, e.psn, psn1, q)
                         ).Else(
                             NextValue(cva, e.va), NextValue(cmr, hit), NextValue(clen, pay),
                             NextValue(qp_wleft[q], e.dlen), NextValue(sh_rx, 1),
                             NextValue(rnext, (ROCE_HEADER_RETH >> dbits) + 1),
-                            If(pay == 0, NextState("WRITE-DONE")).Else(NextState("WRITE-START"))
+                            If(pay == 0, NextState("WRITE-DONE")).Else(NextState("WRITE-ADDR"))
                         )
                     ).Elif(w_middle | w_last,
-                        If(~aligned | ~qp_wact[q] |
-                           (w_middle & ((pay != pmtu) | (qp_wleft[q] <= pmtu))) |
-                           (w_last & ((pay != qp_wleft[q]) | (pay == 0))),
-                            *fatal(ROCE_NAK_INVALID, e.psn, e.psn + 1, q)
+                        If(bad_next,
+                            *fatal(ROCE_NAK_INVALID, e.psn, psn1, q)
                         ).Else(
                             NextValue(cva, qp_wva[q]), NextValue(cmr, qp_wmr[q]), NextValue(clen, pay),
                             NextValue(sh_rx, 0),
                             NextValue(rnext, (ROCE_HEADER >> dbits) + 1),
-                            NextState("WRITE-START")
+                            NextState("WRITE-ADDR")
                         )
                     ).Else(
-                        *fatal(ROCE_NAK_INVALID, e.psn, e.psn + 1, q)
+                        *fatal(ROCE_NAK_INVALID, e.psn, psn1, q)
                     )
                 )
             )
@@ -789,10 +842,17 @@ class FabricRoCEWide(LiteXModule):
             rem.eq(clen[:dbits]),
             lastbe.eq(Mux(rem == 0, (1 << dw) - 1, (Constant(1, dw + 1) << rem) - 1)),
         ]
+        # Page table and buffer reads for the packet (from the registers the decision set), used
+        # in WRITE-START.
+        fsm.act("WRITE-ADDR",
+            pva.eq(cva), pmr.eq(cmr), plen.eq(clen),
+            rd_adr.eq(Mux(sh_rx, ROCE_HEADER_RETH >> dbits, ROCE_HEADER >> dbits)),
+            NextState("WRITE-START")
+        )
         fsm.act("WRITE-START",
             pva.eq(cva), pmr.eq(cmr), plen.eq(clen),
             rd_adr.eq(rnext),
-            # Page table answers (read in IDLE) and the first buffer beat (rbuf_rd) are here.
+            # Page table answers (read in WRITE-ADDR) and the first buffer beat (rbuf_rd) are here.
             jobs.sink.write.eq(1),
             jobs.sink.slot.eq(rslot),
             jobs.sink.rb.eq(rnext),
@@ -858,11 +918,12 @@ class FabricRoCEWide(LiteXModule):
             Case(wf[:dbits], {k: NextValue(wword, wwin2[8*k:8*k + 32]) for k in range(2, dw, 4)}),
             NextState("WRITE-WORD-3")
         )
-        # Word path: the word address of ``pva`` (the page plus the offset in it).
+        # Word path: the word address of ``pva`` (the page plus the offset in it), in the states
+        # after the page table read (same ``pva`` the cycle before: its offset is offa_r).
         gwa  = Signal(abits)
         lane = Signal(lwbits)
         self.comb += [
-            gwa.eq(ga + offa[2:page_bits]),
+            gwa.eq(ga + offa_r[2:page_bits]),
             lane.eq(gwa[:lwbits]),
         ]
         fsm.act("WRITE-WORD-3",
@@ -883,7 +944,7 @@ class FabricRoCEWide(LiteXModule):
                 pool.source.ready.eq(1),
                 If(pool.source.valid,
                     If(pool.source.status != FABRIC_OK,
-                        *fatal(ROCE_NAK_OPERATION, e.psn, e.psn + 1, cq)
+                        *fatal(ROCE_NAK_OPERATION, e.psn, psn1, cq)
                     ).Else(
                         NextValue(dirty[ea_r], 1), NextValue(slow_words, slow_words + 1),
                         NextValue(wi, wi + 1), NextState("WRITE-WORD")

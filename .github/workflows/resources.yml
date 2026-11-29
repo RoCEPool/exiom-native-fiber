@@ -1,7 +1,8 @@
 name: resources
 
 # Resource usage of a Fabric node after synthesis (Yosys, UltraScale+ cells), for several sizes of
-# fabric: bench/fabric/resources.py. Started by hand, and when the script or this file changes.
+# fabric: bench/fabric/resources.py. Started by hand, and when the script, this file or the wide
+# RoCE target changes.
 # The table is in the job summaries and in the fabric-resources artifacts.
 
 on:
@@ -10,6 +11,8 @@ on:
     paths:
       - "bench/fabric/resources.py"
       - ".github/workflows/resources.yml"
+      - "exiom/wide.py"
+      - "exiom/roce_wide.py"
 
 jobs:
   synth:
