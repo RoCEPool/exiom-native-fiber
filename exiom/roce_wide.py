@@ -242,7 +242,12 @@ class FabricRoCEWide(LiteXModule):
         accept    = Signal()
         release_d = Signal()                    # A slot given back by the processing.
         release_m = Signal()                    # A slot given back by the mover.
-        self.sync += used.eq(used + accept - release_d - release_m)
+        # Slots given back count a cycle later (taking a slot waits that cycle more at most).
+        released = Signal(2)
+        self.sync += [
+            released.eq(release_d + release_m),
+            used.eq(used + accept - released),
+        ]
         t      = Signal(16 - dbits)             # Beat in the frame.
         first  = Signal()
         hdr    = Signal(8*2*dw)                 # The first two beats (headers).
