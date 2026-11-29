@@ -630,17 +630,11 @@ class FabricRoCEWide(LiteXModule):
         rpsn   = Signal(24)
         rfirst = Signal()
 
-        # Page table reads: in DECIDE from the packet, in READ-NEXT from the next response, else from
+        # Page table reads: in WRITE-ADDR for the packet, in READ-NEXT from the next response, else from
         # ``cva``/``cmr`` (the word path).
         pva  = Signal(64)
         pmr  = Signal(mr_bits)
         plen = Signal(16)
-        va_c = Signal(64)
-        mr_c = Signal(mr_bits)
-        self.comb += [
-            va_c.eq(Mux(w_middle | w_last, qp_wva[q], e.va)),
-            mr_c.eq(Mux(w_middle | w_last, qp_wmr[q], hit)),
-        ]
         offa = Signal(64)
         offb = Signal(64)
         ea   = Signal(16)
@@ -747,10 +741,8 @@ class FabricRoCEWide(LiteXModule):
         self.comb += [
             self.idle.eq(fsm.ongoing("IDLE") & ~e.valid & ~obuf.source.valid &
                 ~reduce(or_, [st.valid for st in stages[1:]])),
-            rd_slot.eq(Mux(fsm.ongoing("DECIDE"), e.slot, rslot)),
+            rd_slot.eq(rslot),
         ]
-        sh_c = Signal()
-        self.comb += sh_c.eq(has_reth)
         fsm.act("IDLE",
             If(e.valid, NextState("CHECK"))
         )
@@ -758,9 +750,6 @@ class FabricRoCEWide(LiteXModule):
             NextState("DECIDE")
         )
         fsm.act("DECIDE",
-            # Page table and buffer reads for the packet, used in WRITE-START.
-            pva.eq(va_c), pmr.eq(mr_c), plen.eq(pay),
-            rd_adr.eq(Mux(sh_c, ROCE_HEADER_RETH >> dbits, ROCE_HEADER >> dbits)),
             If(e.valid,
                 NextValue(cq, q),
                 NextValue(rslot, e.slot),
@@ -811,7 +800,7 @@ class FabricRoCEWide(LiteXModule):
                             NextValue(cva, e.va), NextValue(cmr, hit), NextValue(clen, pay),
                             NextValue(qp_wleft[q], e.dlen), NextValue(sh_rx, 1),
                             NextValue(rnext, (ROCE_HEADER_RETH >> dbits) + 1),
-                            If(pay == 0, NextState("WRITE-DONE")).Else(NextState("WRITE-START"))
+                            If(pay == 0, NextState("WRITE-DONE")).Else(NextState("WRITE-ADDR"))
                         )
                     ).Elif(w_middle | w_last,
                         If(bad_next,
@@ -820,7 +809,7 @@ class FabricRoCEWide(LiteXModule):
                             NextValue(cva, qp_wva[q]), NextValue(cmr, qp_wmr[q]), NextValue(clen, pay),
                             NextValue(sh_rx, 0),
                             NextValue(rnext, (ROCE_HEADER >> dbits) + 1),
-                            NextState("WRITE-START")
+                            NextState("WRITE-ADDR")
                         )
                     ).Else(
                         *fatal(ROCE_NAK_INVALID, e.psn, psn1, q)
@@ -853,10 +842,17 @@ class FabricRoCEWide(LiteXModule):
             rem.eq(clen[:dbits]),
             lastbe.eq(Mux(rem == 0, (1 << dw) - 1, (Constant(1, dw + 1) << rem) - 1)),
         ]
+        # Page table and buffer reads for the packet (from the registers the decision set), used
+        # in WRITE-START.
+        fsm.act("WRITE-ADDR",
+            pva.eq(cva), pmr.eq(cmr), plen.eq(clen),
+            rd_adr.eq(Mux(sh_rx, ROCE_HEADER_RETH >> dbits, ROCE_HEADER >> dbits)),
+            NextState("WRITE-START")
+        )
         fsm.act("WRITE-START",
             pva.eq(cva), pmr.eq(cmr), plen.eq(clen),
             rd_adr.eq(rnext),
-            # Page table answers (read in DECIDE) and the first buffer beat (rbuf_rd) are here.
+            # Page table answers (read in WRITE-ADDR) and the first buffer beat (rbuf_rd) are here.
             jobs.sink.write.eq(1),
             jobs.sink.slot.eq(rslot),
             jobs.sink.rb.eq(rnext),
