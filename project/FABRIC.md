@@ -498,16 +498,20 @@ path between registers):
 
 | Configuration | LUT | FF | LUT RAM | Block RAM | Logic levels | LUT % of VU13P |
 |---|---|---|---|---|---|---|
-| ICRC engine, 64-byte beats | 6991 | 1211 | 0 | 0 | 10 | 0.4 |
-| RoCE target, 64-byte beats | 35282 | 13226 | 2854 | 59 | 23 | 2.2 |
-| ICRC engine, 128-byte beats | 13455 | 2233 | 0 | 0 | 12 | 0.8 |
-| RoCE target, 128-byte beats | 54237 | 16927 | 4134 | 122 | 25 | 3.4 |
+| ICRC engine, 64-byte beats | 6509 | 2018 | 0 | 0 | 6 | 0.4 |
+| RoCE target, 64-byte beats | 36929 | 16483 | 2854 | 59 | 12 | 2.3 |
+| ICRC engine, 128-byte beats | 14437 | 3787 | 0 | 0 | 7 | 0.8 |
+| RoCE target, 128-byte beats | 54549 | 22190 | 4134 | 122 | 12 | 3.5 |
 
-The longest path of the target is in the decision stage: the R_Key of the packet compared with
-those of the regions, the region found, its range checked, then the page table address or the
-memory command. This Yosys maps no carry chains for this family (adders and comparators as LUTs),
-so paths with arithmetic count more levels than on the device; the clock is Vivado's to tell.
-Next step for the clock: the region match and range checks a cycle ahead of the decision.
+From 23 and 25 levels before the pipelining for the clock: the checks of a packet against its
+queue pair and the regions as registers before the decision (IDLE, CHECK, DECIDE: two cycles
+more per packet, a 4 KiB packet being 64 or 32 beats); the length checks, the received ICRC and
+the header checks of the receive path taken on the beats before they reach it; the ICRC engine in
+five stages; the page table read of a write from the registers of the decision (WRITE-ADDR); the
+slots given back counted a cycle later. The longest paths left are address arithmetic (offset in
+the region, page table entry) and the state of a queue pair. This Yosys maps no carry chains for
+this family (adders and comparators as LUTs), so paths with arithmetic count more levels than on
+the device; the clock is Vivado's to tell.
 
 200 Gb/s is 25 GB/s: 64 bytes per cycle at 390 MHz, or 128 bytes per cycle at 195 MHz. The
 clock reached is the implementation's (Vivado); the simulation gives bytes per cycle. The fast
