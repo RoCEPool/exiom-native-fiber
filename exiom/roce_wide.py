@@ -247,7 +247,6 @@ class FabricRoCEWide(LiteXModule):
         wslot  = Signal(slot_bits)
         taking = Signal()
         take   = Signal()
-        prev_raw = Signal(8*dw)
         flen   = Signal(16)                     # Length the IP header gives.
         flen_now = Signal(16)
         self.comb += [
@@ -268,20 +267,33 @@ class FabricRoCEWide(LiteXModule):
             return Cat(*[hdr_now[8*(first_byte + length - 1 - i):8*(first_byte + length - i)] for i in range(length)])
 
         # ICRC received: 4 bytes at N - 4, in this beat or across the last two.
+        # Taken a stage before, a register with the beat here.
+        pre       = stages[-2]
+        pre_prev  = Signal(8*dw)
         rx_window = Signal(16*dw)
-        rx_off    = Signal(dbits + 2)
+        icrc_cut  = Signal(32)
         icrc_rx   = Signal(32)
         self.comb += [
-            rx_window.eq(Cat(prev_raw, rxd.data)),
-            rx_off.eq(rxd.ioff),
-            Case(rx_off, {k: icrc_rx.eq(rx_window[8*k:8*k + 32]) for k in range(dw - 2, 2*dw - 4, 4)}),
+            rx_window.eq(Cat(pre_prev, pre.data)),
+            Case(pre.ioff, {k: icrc_cut.eq(rx_window[8*k:8*k + 32]) for k in range(dw - 2, 2*dw - 4, 4)}),
         ]
+        self.sync += If(pre.valid, pre_prev.eq(pre.data), icrc_rx.eq(icrc_cut))
+
+        # Addresses and ports (in the first beat), checked a stage before too.
+        pre_t  = Signal()   # Not the first beat.
+        hdr_ok = Signal()
+        def pbe(first_byte, length):
+            return Cat(*[pre.data[8*(first_byte + length - 1 - i):8*(first_byte + length - i)] for i in range(length)])
+        self.sync += If(pre.valid,
+            pre_t.eq(~pre.last),
+            If(~pre_t, hdr_ok.eq(
+                (pbe(0, 6) == mac) & (pbe(12, 2) == 0x0800) & (pbe(14, 1) == 0x45) & (pbe(23, 1) == 17) &
+                (pbe(30, 4) == ip) & (pbe(36, 2) == ROCE_PORT)))
+        )
 
         mine = Signal()
         self.comb += mine.eq(
-            (be(0, 6) == mac) & (be(12, 2) == 0x0800) & (be(14, 1) == 0x45) & (be(23, 1) == 17) &
-            (be(30, 4) == ip) & (be(36, 2) == ROCE_PORT) &
-            rxd.lenok)
+            hdr_ok & rxd.lenok)
         fits = Signal()
         self.comb += fits.eq(t < slot_beats)
         icrc_ok = Signal()
@@ -306,7 +318,6 @@ class FabricRoCEWide(LiteXModule):
             accept.eq(fifo.sink.valid),
         ]
         self.sync += If(rxd.valid,
-            prev_raw.eq(rxd.data),
             If(t == 0, hdr[:8*dw].eq(rxd.data), flen.eq(flen_now), taking.eq(fifo.sink.ready & (used < slots))),
             If(t == 1, hdr[8*dw:].eq(rxd.data)),
             t.eq(t + 1),
