@@ -523,6 +523,10 @@ class FabricRoCEWide(LiteXModule):
         self.comb += [
             epsn.eq(qp_epsn[q]),
             diff.eq(e.psn - epsn),
+        ]
+        # Registers too: the queue pair state is the one the decision sees (packets go through
+        # IDLE and CHECK before DECIDE, the decision of the packet before being over).
+        self.sync += [
             inorder.eq(diff == 0),
             dup.eq(diff[23]),
         ]
@@ -572,6 +576,21 @@ class FabricRoCEWide(LiteXModule):
             (~has_reth | ((e.va[:2] == 0) & (e.dlen[:2] == 0))))
         npkts = Signal(24)
         self.sync += npkts.eq(Mux(e.dlen == 0, 1, (e.dlen + pmtu - 1)[pmtu_bits:]))
+
+        bad_first = Signal()   # WRITE FIRST / ONLY invalid.
+        bad_next  = Signal()   # WRITE MIDDLE / LAST invalid.
+        psn1      = Signal(24)
+        psnn      = Signal(24)
+        self.sync += [
+            bad_first.eq(~aligned | qp_wact[q] |
+                (w_first & ((pay != pmtu) | (e.dlen <= pmtu))) |
+                (w_only & (pay != e.dlen))),
+            bad_next.eq(~aligned | ~qp_wact[q] |
+                (w_middle & ((pay != pmtu) | (qp_wleft[q] <= pmtu))) |
+                (w_last & ((pay != qp_wleft[q]) | (pay == 0)))),
+            psn1.eq(e.psn + 1),
+            psnn.eq(e.psn + npkts),
+        ]
 
         cnp_timer = Signal(max=cnp_interval + 1)
         cnp_done  = Signal()
@@ -659,7 +678,7 @@ class FabricRoCEWide(LiteXModule):
         # End of a write packet: its queue pair (the data is placed, or is being placed by the mover).
         def write_book():
             return [
-                NextValue(qp_epsn[cq], e.psn + 1),
+                NextValue(qp_epsn[cq], psn1),
                 If(w_first | w_middle,
                     NextValue(qp_wact[cq], 1),
                     NextValue(qp_wva[cq], cva + clen),
@@ -757,21 +776,19 @@ class FabricRoCEWide(LiteXModule):
                     NextValue(qp_nak[q], 0),
                     If(rd,
                         If(~aligned | (pay != 0),
-                            *fatal(ROCE_NAK_INVALID, e.psn, e.psn + npkts, q)
+                            *fatal(ROCE_NAK_INVALID, e.psn, psnn, q)
                         ).Elif(~mr_ok_rd,
-                            *fatal(ROCE_NAK_ACCESS, e.psn, e.psn + npkts, q)
+                            *fatal(ROCE_NAK_ACCESS, e.psn, psnn, q)
                         ).Else(
                             NextValue(qp_msn[q], qp_msn[q] + 1),
-                            NextValue(qp_epsn[q], e.psn + npkts),
+                            NextValue(qp_epsn[q], psnn),
                             NextState("READ-START")
                         )
                     ).Elif(w_first | w_only,
-                        If(~aligned | qp_wact[q] |
-                           (w_first & ((pay != pmtu) | (e.dlen <= pmtu))) |
-                           (w_only & (pay != e.dlen)),
-                            *fatal(ROCE_NAK_INVALID, e.psn, e.psn + 1, q)
+                        If(bad_first,
+                            *fatal(ROCE_NAK_INVALID, e.psn, psn1, q)
                         ).Elif(~mr_ok_wr,
-                            *fatal(ROCE_NAK_ACCESS, e.psn, e.psn + 1, q)
+                            *fatal(ROCE_NAK_ACCESS, e.psn, psn1, q)
                         ).Else(
                             NextValue(cva, e.va), NextValue(cmr, hit), NextValue(clen, pay),
                             NextValue(qp_wleft[q], e.dlen), NextValue(sh_rx, 1),
@@ -779,10 +796,8 @@ class FabricRoCEWide(LiteXModule):
                             If(pay == 0, NextState("WRITE-DONE")).Else(NextState("WRITE-START"))
                         )
                     ).Elif(w_middle | w_last,
-                        If(~aligned | ~qp_wact[q] |
-                           (w_middle & ((pay != pmtu) | (qp_wleft[q] <= pmtu))) |
-                           (w_last & ((pay != qp_wleft[q]) | (pay == 0))),
-                            *fatal(ROCE_NAK_INVALID, e.psn, e.psn + 1, q)
+                        If(bad_next,
+                            *fatal(ROCE_NAK_INVALID, e.psn, psn1, q)
                         ).Else(
                             NextValue(cva, qp_wva[q]), NextValue(cmr, qp_wmr[q]), NextValue(clen, pay),
                             NextValue(sh_rx, 0),
@@ -790,7 +805,7 @@ class FabricRoCEWide(LiteXModule):
                             NextState("WRITE-START")
                         )
                     ).Else(
-                        *fatal(ROCE_NAK_INVALID, e.psn, e.psn + 1, q)
+                        *fatal(ROCE_NAK_INVALID, e.psn, psn1, q)
                     )
                 )
             )
@@ -914,7 +929,7 @@ class FabricRoCEWide(LiteXModule):
                 pool.source.ready.eq(1),
                 If(pool.source.valid,
                     If(pool.source.status != FABRIC_OK,
-                        *fatal(ROCE_NAK_OPERATION, e.psn, e.psn + 1, cq)
+                        *fatal(ROCE_NAK_OPERATION, e.psn, psn1, cq)
                     ).Else(
                         NextValue(dirty[ea_r], 1), NextValue(slow_words, slow_words + 1),
                         NextValue(wi, wi + 1), NextState("WRITE-WORD")
