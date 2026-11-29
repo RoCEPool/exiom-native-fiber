@@ -493,7 +493,8 @@ class FabricRoCEWide(LiteXModule):
         e = fifo.source
         # The checks of the packet that depend on it and the configuration only (queue pair,
         # region found by its R_Key and its range, lengths) are registers, from the packet at the
-        # head of the queue a cycle before: the decision (DECIDE) uses them.
+        # head of the queue one or two cycles before: the decision (DECIDE, after IDLE and CHECK)
+        # uses them.
         cq    = Signal(qp_bits)
         q_c   = Signal(qp_bits)
         q     = Signal(qp_bits)
@@ -531,24 +532,29 @@ class FabricRoCEWide(LiteXModule):
             short.eq(e.length < hlen_rx + 4),
         ]
         self.sync += pay.eq(e.length - hlen_rx - 4)
-        hit_c   = Signal(mr_bits)
+        # Regions, in two cycles: the R_Key and protection domain matches and the range bounds,
+        # then the range checks and the region found (the first one matching).
         hit     = Signal(mr_bits)
         hits    = Signal(mrs)
+        hits_r  = Signal(mrs)
         allowed = Signal(mrs)
         for m in range(mrs):
+            ge  = Signal(name=f"mr_ge{m}")
             end = Signal(66, name=f"mr_end{m}")
-            self.comb += [
+            self.sync += [
+                hits_r[m].eq(mr_valid[m] & (mr_rkey[m] == e.rkey) & (mr_pd[m] == qp_pd[q_c])),
+                ge.eq(e.va >= mr_va[m]),
                 end.eq(e.va - mr_va[m] + e.dlen),
-                hits[m].eq(mr_valid[m] & (mr_rkey[m] == e.rkey) & (mr_pd[m] == qp_pd[q_c])),
-                allowed[m].eq((e.va >= mr_va[m]) & (end <= mr_length[m])),
+                allowed[m].eq(ge & (end <= mr_length[m])),
             ]
-        self.comb += If(hits != 0, *[If(hits[m], hit_c.eq(m)) for m in reversed(range(mrs))])
+        hit_c = Signal(mr_bits)
+        self.comb += If(hits_r != 0, *[If(hits_r[m], hit_c.eq(m)) for m in reversed(range(mrs))])
+        self.sync += [hits.eq(hits_r), hit.eq(hit_c)]
         mr_ok_rd = Signal()
         mr_ok_wr = Signal()
-        self.sync += [
-            hit.eq(hit_c),
-            mr_ok_rd.eq((e.dlen == 0) | ((hits != 0) & Array(allowed[m] for m in range(mrs))[hit_c] & mr_access[hit_c][0])),
-            mr_ok_wr.eq((e.dlen == 0) | ((hits != 0) & Array(allowed[m] for m in range(mrs))[hit_c] & mr_access[hit_c][1])),
+        self.comb += [
+            mr_ok_rd.eq((e.dlen == 0) | ((hits != 0) & Array(allowed[m] for m in range(mrs))[hit] & mr_access[hit][0])),
+            mr_ok_wr.eq((e.dlen == 0) | ((hits != 0) & Array(allowed[m] for m in range(mrs))[hit] & mr_access[hit][1])),
         ]
         aligned = Signal()
         self.sync += aligned.eq((e.pad == 0) & ((e.length - hlen_rx)[:2] == 0) & ~short &
@@ -698,7 +704,10 @@ class FabricRoCEWide(LiteXModule):
         sh_c = Signal()
         self.comb += sh_c.eq(has_reth)
         fsm.act("IDLE",
-            If(e.valid, NextState("DECIDE"))
+            If(e.valid, NextState("CHECK"))
+        )
+        fsm.act("CHECK",
+            NextState("DECIDE")
         )
         fsm.act("DECIDE",
             # Page table and buffer reads for the packet, used in WRITE-START.
