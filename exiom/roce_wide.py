@@ -206,16 +206,18 @@ class FabricRoCEWide(LiteXModule):
         self.submodules += rx_icrc
         t_in    = Signal(16 - dbits)
         flen_in = Signal(16)
+        first_in = Signal(reset=1)
         self.comb += [
             rx_icrc.data.eq(sink.data),
-            rx_icrc.first.eq(t_in == 0),
+            rx_icrc.first.eq(first_in),
             rx_icrc.valid.eq(sink.valid),
             rx_icrc.advance.eq(sink.valid),
-            rx_icrc.length.eq(Mux(t_in == 0, 14 + Cat(sink.data[8*17:8*18], sink.data[8*16:8*17]), flen_in)),
+            rx_icrc.length.eq(Mux(first_in, 14 + Cat(sink.data[8*17:8*18], sink.data[8*16:8*17]), flen_in)),
         ]
         self.sync += If(sink.valid,
             t_in.eq(Mux(sink.last, 0, t_in + 1)),
-            If(t_in == 0, flen_in.eq(rx_icrc.length)),
+            first_in.eq(sink.last),
+            If(first_in, flen_in.eq(rx_icrc.length)),
         )
         # Length checks on the incoming beats too, given with the beats: the frame has the length
         # its IP header says, at least the headers and the ICRC (lenok), fits in a slot (fitok).
