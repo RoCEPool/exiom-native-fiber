@@ -217,10 +217,23 @@ class FabricRoCEWide(LiteXModule):
             t_in.eq(Mux(sink.last, 0, t_in + 1)),
             If(t_in == 0, flen_in.eq(rx_icrc.length)),
         )
-        stages = [sink] + [stream.Endpoint(beat_layout(dw)) for _ in range(WideICRC.LATENCY)]
+        # Length checks on the incoming beats too, given with the beats: the frame has the length
+        # its IP header says, at least the headers and the ICRC (lenok), fits in a slot (fitok).
+        # And where the received ICRC is (ioff: from the start of the beat before).
+        rx_beat = beat_layout(dw) + [("lenok", 1), ("fitok", 1), ("ioff", dbits + 2)]
+        head = stream.Endpoint(rx_beat)
+        self.comb += [
+            head.valid.eq(sink.valid), head.data.eq(sink.data), head.last.eq(sink.last), head.bytes.eq(sink.bytes),
+            head.lenok.eq((((t_in << dbits) + sink.bytes) == rx_icrc.length) & (rx_icrc.length >= ROCE_HEADER + 4)),
+            head.fitok.eq(rx_icrc.length <= slot_beats*dw),
+            head.ioff.eq(rx_icrc.length - 4 - (t_in << dbits) + dw),
+        ]
+        stages = [head] + [stream.Endpoint(rx_beat) for _ in range(WideICRC.LATENCY)]
         for i in range(WideICRC.LATENCY):
             self.sync += [stages[i + 1].valid.eq(stages[i].valid), stages[i + 1].data.eq(stages[i].data),
-                stages[i + 1].last.eq(stages[i].last), stages[i + 1].bytes.eq(stages[i].bytes)]
+                stages[i + 1].last.eq(stages[i].last), stages[i + 1].bytes.eq(stages[i].bytes),
+                stages[i + 1].lenok.eq(stages[i].lenok), stages[i + 1].fitok.eq(stages[i].fitok),
+                stages[i + 1].ioff.eq(stages[i].ioff)]
         rxd = stages[-1]
 
         used      = Signal(max=slots + 1)       # Slots holding a frame not done with.
@@ -260,17 +273,15 @@ class FabricRoCEWide(LiteXModule):
         icrc_rx   = Signal(32)
         self.comb += [
             rx_window.eq(Cat(prev_raw, rxd.data)),
-            rx_off.eq(flen_now - 4 - (t << dbits) + dw),
+            rx_off.eq(rxd.ioff),
             Case(rx_off, {k: icrc_rx.eq(rx_window[8*k:8*k + 32]) for k in range(dw - 2, 2*dw - 4, 4)}),
         ]
-        received = Signal(16)
-        self.comb += received.eq((t << dbits) + rxd.bytes)
 
         mine = Signal()
         self.comb += mine.eq(
             (be(0, 6) == mac) & (be(12, 2) == 0x0800) & (be(14, 1) == 0x45) & (be(23, 1) == 17) &
             (be(30, 4) == ip) & (be(36, 2) == ROCE_PORT) &
-            (received == flen_now) & (received >= ROCE_HEADER + 4))
+            rxd.lenok)
         fits = Signal()
         self.comb += fits.eq(t < slot_beats)
         icrc_ok = Signal()
@@ -291,7 +302,7 @@ class FabricRoCEWide(LiteXModule):
             fifo.sink.rkey.eq(be(62, 4)),
             fifo.sink.dlen.eq(be(66, 4)),
             fifo.sink.ce.eq(hdr_now[8*15:8*15 + 2] == 0b11),
-            fifo.sink.valid.eq(rxd.valid & rxd.last & mine & icrc_ok & take & (received <= slot_beats*dw)),
+            fifo.sink.valid.eq(rxd.valid & rxd.last & mine & icrc_ok & take & rxd.fitok),
             accept.eq(fifo.sink.valid),
         ]
         self.sync += If(rxd.valid,
@@ -301,7 +312,7 @@ class FabricRoCEWide(LiteXModule):
             t.eq(t + 1),
             If(rxd.last,
                 t.eq(0),
-                If(~mine | (received > slot_beats*dw),
+                If(~mine | ~rxd.fitok,
                     ignored.eq(ignored + 1)
                 ).Elif(~icrc_ok,
                     icrc_errors.eq(icrc_errors + 1)
