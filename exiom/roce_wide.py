@@ -917,11 +917,12 @@ class FabricRoCEWide(LiteXModule):
             Case(wf[:dbits], {k: NextValue(wword, wwin2[8*k:8*k + 32]) for k in range(2, dw, 4)}),
             NextState("WRITE-WORD-3")
         )
-        # Word path: the word address of ``pva`` (the page plus the offset in it).
+        # Word path: the word address of ``pva`` (the page plus the offset in it), in the states
+        # after the page table read (same ``pva`` the cycle before: its offset is offa_r).
         gwa  = Signal(abits)
         lane = Signal(lwbits)
         self.comb += [
-            gwa.eq(ga + offa[2:page_bits]),
+            gwa.eq(ga + offa_r[2:page_bits]),
             lane.eq(gwa[:lwbits]),
         ]
         fsm.act("WRITE-WORD-3",

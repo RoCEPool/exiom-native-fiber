@@ -134,11 +134,11 @@ class WideICRC(LiteXModule):
     cycles after the beat where the covered bytes end was taken, ``icrc`` (as sent: least
     significant byte first) then holds the ICRC of the frame until the next ``done``.
 
-    Four stages: the beat taken and where its CRC input is (from the frame length); lining it
-    up; its data term (a XOR over the beat); the register (data term XOR the register after ``dw``
+    Five stages: the beat taken and where its CRC input is (from the frame length); lining it
+    up; its data term (a XOR over the beat, in two); the register (data term XOR the register after ``dw``
     zero bytes: a XOR of 32 bits, the only feedback). ``impl``: "xor" (XOR trees, for synthesis) or "table" (table lookups, the same
     function: faster to simulate)."""
-    LATENCY = 4
+    LATENCY = 5
 
     def __init__(self, dw=64, impl="table"):
         assert dw in (64, 128)
@@ -247,21 +247,34 @@ class WideICRC(LiteXModule):
             p1_start.eq(sstart),
         ]
 
-        # Stage 2: its data term.
+        # Stages 2 and 3: its data term, in two cycles (XORs of up to 36 bits, then of these).
+        if impl == "xor":
+            _, dmat = crc_matrices(dw)
+            groups = [[bits[i:i + 36] for i in range(0, len(bits), 36)] for bits in dmat]
+            parts  = [Signal(len(g), name=f"part{b}") for b, g in enumerate(groups)]
+            self.sync += [parts[b].eq(Cat(*[xor_tree(p1_piece[i] for i in g) for g in groups[b]]))
+                for b in range(32)]
+            term = Cat(*[xor_tree(part[k] for k in range(len(part))) for part in parts])
+        else:
+            parts = Signal(32)
+            self.sync += parts.eq(crc_data(p1_piece, dw, impl))
+            term = parts
+        q_emit  = Signal(); q_init = Signal(); q_done = Signal(); q_start = Signal(32)
+        self.sync += [q_emit.eq(p1_emit), q_init.eq(p1_init), q_done.eq(p1_done), q_start.eq(p1_start)]
         p2_emit  = Signal()
         p2_init  = Signal()
         p2_done  = Signal()
         p2_data  = Signal(32)
         p2_start = Signal(32)
         self.sync += [
-            p2_emit.eq(p1_emit),
-            p2_init.eq(p1_init),
-            p2_done.eq(p1_done),
-            p2_data.eq(crc_data(p1_piece, dw, impl)),
-            p2_start.eq(p1_start),
+            p2_emit.eq(q_emit),
+            p2_init.eq(q_init),
+            p2_done.eq(q_done),
+            p2_data.eq(term),
+            p2_start.eq(q_start),
         ]
 
-        # Stage 3: the register.
+        # Stage 4: the register.
         crc = Signal(32)
         nxt = Signal(32)
         self.comb += nxt.eq(Mux(p2_init, p2_start, crc_state(crc, dw, impl)) ^ p2_data)
