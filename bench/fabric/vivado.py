@@ -313,6 +313,19 @@ def parse_timing(text):
         return None
     return {"wns": float(m.group(1)), "tns": float(m.group(2)), "failing": int(m.group(3))}
 
+def parse_clocks(text):
+    """WNS of each clock with paths inside it (the Intra Clock Table of report_timing_summary)."""
+    m = re.search(r"\| Intra Clock Table.*?\n-+\n\n.*?\n\s*-+.*?\n(.*?)\n\n", text, re.S)
+    clocks = {}
+    for line in (m.group(1).splitlines() if m else []):
+        f = line.split()
+        if len(f) >= 2:
+            try:
+                clocks[f[0]] = float(f[1])
+            except ValueError:
+                pass
+    return clocks
+
 def parse_util(text):
     cells = {}
     for key, pattern in (("LUT", r"\|\s*CLB LUTs\*?\s*\|\s*(\d+)"), ("FF", r"\|\s*CLB Registers\s*\|\s*(\d+)"),
@@ -342,9 +355,15 @@ def parse(out):
         if timing:
             period = 1000/mhz
             r.update(timing)
-            r["fmax_mhz"] = round(1000/(period - timing["wns"]), 1)
+            # The clock reached: the sys clock's own slack (in the whole chip, the worst path
+            # may be in another clock).
+            clocks = parse_clocks(read("timing.rpt") or read("synth_timing.rpt"))
+            r["clocks"] = clocks
+            sys_wns = clocks.get("sys_clk", timing["wns"])
+            r["sys_wns"] = sys_wns
+            r["fmax_mhz"] = round(1000/(period - sys_wns), 1)
             r["met"] = timing["wns"] >= 0
-            r["gbps"] = round(r["fmax_mhz"]*1e6*dw*8/1e9, 1) if not r["met"] else round(mhz*1e6*dw*8/1e9, 1)
+            r["gbps"] = round(min(r["fmax_mhz"], mhz)*1e6*dw*8/1e9, 1)
         r.update(parse_util(read("util.rpt") or read("synth_util.rpt")))
         r["worst"] = parse_worst(read("worst.rpt"))
         results[name] = r
@@ -359,11 +378,14 @@ def main():
     a = p.parse_args()
     if a.parse:
         results = parse(a.out)
-        print(f"{'Configuration':14} {'Stage':12} {'Target':>8} {'WNS ns':>8} {'Fmax':>7} {'Gb/s':>6} {'LUT':>7} {'FF':>7} {'BRAM':>5}  Met")
+        print(f"{'Configuration':14} {'Stage':12} {'Target':>8} {'WNS ns':>8} {'sys Fmax':>8} {'Gb/s':>6} {'LUT':>7} {'FF':>7} {'BRAM':>5}  Met")
         for name, r in results.items():
             print(f"{name:14} {r['stage']:12} {r['target_mhz']:8.1f} {r.get('wns', float('nan')):8.3f} "
-                  f"{r.get('fmax_mhz', 0):7.1f} {r.get('gbps', 0):6.1f} {r.get('LUT', 0):7.0f} {r.get('FF', 0):7.0f} "
+                  f"{r.get('fmax_mhz', 0):8.1f} {r.get('gbps', 0):6.1f} {r.get('LUT', 0):7.0f} {r.get('FF', 0):7.0f} "
                   f"{r.get('BRAM', 0):5.0f}  {r.get('met')}")
+            others = {c: v for c, v in r.get("clocks", {}).items() if c != "sys_clk" and not c.startswith("GTYE4")}
+            if others:
+                print("    other clocks (WNS ns): " + ", ".join(f"{c} {v:+.3f}" for c, v in others.items()))
             w = r["worst"]
             if w["source"]:
                 print(f"    worst path: {w['source']} -> {w['destination']} ({w['levels']}; {w['data_path']})")
