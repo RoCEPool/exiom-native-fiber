@@ -522,6 +522,22 @@ instances, UltraScale+ like the VU13P; the target alone, out of context, 16 queu
 | 128-byte beats | 195.3 MHz | +0.587 ns (met) | 220.6 MHz | 225.9 | 34512 | 23037 | 62 |
 | 64-byte beats | 390.6 MHz | -0.792 ns | 298.3 MHz | 152.7 | 23028 | 17249 | 33 |
 
+Whole chip (`eth128_195`, run gh-46378664598): the 128-byte target behind two 100G MACs
+(`cmac_usplus` IP, CAUI-4 on GTY, AXI4-Stream at 322 MHz; CMACE4_X0Y0 with GTs X0Y0~X0Y3,
+CMACE4_X0Y1 with X0Y12~X0Y15), the ports of `exiom/eth_ports.py` (store and forward per port,
+learned addresses for transmit), block RAM in place of the DRAM; placed and routed in context:
+
+| Clock | Asked | WNS | Clock reached |
+|---|---|---|---|
+| sys (target, ports' sys side) | 195.3 MHz | +0.528 ns | 217.8 MHz |
+| MAC 0 user clock | 322.3 MHz | +0.213 ns | 345 MHz |
+| MAC 1 user clock | 322.3 MHz | +0.305 ns | 356 MHz |
+
+42541 LUT, 43095 FF, 120 block RAM tiles (of which the memory standing in for the DRAM: most),
+2 of 8 CMACs. The first run of it failed at 195 MHz by 2.2 ns: the route from the far MAC's
+port to the target (93% of the delay in the routes); a register stage at the output of the ports
+and between the ports and the MACs closed it. Not in it yet: the PCIe and the DRAM controller.
+
 The 128-byte target closes at the clock of 200 Gb/s with 13% to spare; its worst path is routing
 (5 levels, 89% of the delay in the routes). At 64 bytes the worst path is the address of the page
 table read of a write: the state of the decision to the block RAM address through the offset in
