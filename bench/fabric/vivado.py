@@ -10,7 +10,10 @@
 
 Writes a directory with the Verilog of each configuration, its clock constraint, a Tcl script and
 run.sh (runs the configurations in parallel on a host with Vivado: the AWS FPGA Developer AMI,
-whose license is for the xcvu47p of the F2 instances: UltraScale+ like the VU13P). Then
+whose license is for the xcvu47p of the F2 instances). The board is the Alveo U55C (``--board``):
+its device, xcu55c-fsvh2892-2L-e, is the VU47P die in the same package, so the runs use the
+xcvu47p the license covers, with the MACs on the CMAC sites and GTs wired to the U55C's two QSFP28
+cages and their reference clocks on the U55C's pins. Then
 ``--parse DIR`` reads the reports into a table and JSON: worst slack, the clock reached
 (1 / (period - WNS)), cells, and the path of the worst slack.
 
@@ -26,7 +29,15 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-PART = "xcvu47p-fsvh2892-2-e"
+# Boards: the device to run on and, for the whole chip, each MAC's CMAC site, GTs and reference
+# clock pin (positive side). "u55c": QSFP0 and QSFP1 of the Alveo U55C (as AMD's OpenNIC shell
+# places them), on the xcvu47p (the die and package of the U55C's xcu55c; -2L runs at the speed of
+# -2). "any": the first CMAC sites and GTs the IP offers, the reference clocks placed by Vivado.
+BOARDS = {
+    "u55c": {"part": "xcvu47p-fsvh2892-2-e",
+             "cmacs": [("CMACE4_X0Y3", "X0Y24~X0Y27", "AD42"), ("CMACE4_X0Y4", "X0Y28~X0Y31", "AB42")]},
+    "any":  {"part": "xcvu47p-fsvh2892-2-e", "cmacs": []},
+}
 
 # Name: (bytes per beat, MHz). 200 Gb/s = 25 GB/s. Out of context: the target alone. "eth": the
 # whole chip, the target behind two 100G MACs (CMAC hard blocks, GTY), see EthTop.
@@ -241,6 +252,9 @@ proc valid_values {ip param log} {
   }
   return $vals
 }
+# The board's CMAC sites and GTs ({site gts} per MAC), when it gives them.
+set cmac_sites {}
+if {[file exists $name/board.tcl]} { source $name/board.tcl }
 set used_gt {}
 for {set i 0} {$i < 2} {incr i} {
   create_ip -name cmac_usplus -vendor xilinx.com -library ip -module_name cmac_usplus_$i -dir $name/ip
@@ -249,12 +263,17 @@ for {set i 0} {$i < 2} {incr i} {
     CONFIG.GT_REF_CLK_FREQ {161.1328125} CONFIG.GT_DRP_CLK {100} CONFIG.ENABLE_AXI_INTERFACE {0}] $ip
   # A CMAC site and GTs of its own: the first ones the IP offers that the other MAC does not use
   # (the IP tells its valid values when given one that is not).
-  set cores [lsort [valid_values $ip CMAC_CORE_SELECT $name/vivado.log]]
-  puts "CMAC sites: $cores"
-  set_property CONFIG.CMAC_CORE_SELECT [lindex $cores $i] $ip
-  set gts [valid_values $ip GT_GROUP_SELECT $name/vivado.log]
-  puts "GT groups for [lindex $cores $i]: $gts"
-  foreach g $gts { if {[lsearch $used_gt $g] < 0} { set_property CONFIG.GT_GROUP_SELECT $g $ip; lappend used_gt $g; break } }
+  if {[llength $cmac_sites] > $i} {
+    set_property CONFIG.CMAC_CORE_SELECT [lindex $cmac_sites $i 0] $ip
+    set_property CONFIG.GT_GROUP_SELECT  [lindex $cmac_sites $i 1] $ip
+  } else {
+    set cores [lsort [valid_values $ip CMAC_CORE_SELECT $name/vivado.log]]
+    puts "CMAC sites: $cores"
+    set_property CONFIG.CMAC_CORE_SELECT [lindex $cores $i] $ip
+    set gts [valid_values $ip GT_GROUP_SELECT $name/vivado.log]
+    puts "GT groups for [lindex $cores $i]: $gts"
+    foreach g $gts { if {[lsearch $used_gt $g] < 0} { set_property CONFIG.GT_GROUP_SELECT $g $ip; lappend used_gt $g; break } }
+  }
   puts "cmac_usplus_$i: [get_property CONFIG.CMAC_CORE_SELECT $ip] [get_property CONFIG.GT_GROUP_SELECT $ip]"
   generate_target all $ip
   foreach f [glob -nocomplain $name/ip/cmac_usplus_$i/*.veo] { file copy -force $f $name/ }
@@ -277,7 +296,7 @@ report_clock_interaction -file $name/clocks.rpt
 puts "DONE $name"
 """
 
-def write(out, names):
+def write(out, names, board="u55c"):
     from resources import RoCEWideTop, write_verilog
     os.makedirs(out, exist_ok=True)
     for name in names:
@@ -294,6 +313,11 @@ def write(out, names):
                         # is asynchronous to every other clock (the GTs' clocks are named by the IP).
                         "set_clock_groups -asynchronous -group [get_clocks sys_clk] "
                         "-group [get_clocks -filter {NAME != sys_clk}]\n")
+                for i, (site, gts, pin) in enumerate(BOARDS[board]["cmacs"]):
+                    f.write(f"set_property PACKAGE_PIN {pin} [get_ports gt{i}_refclk_p]\n")
+            with open(os.path.join(out, name, "board.tcl"), "w") as f:
+                f.write(f"# {board}\nset cmac_sites {{" +
+                        " ".join(f"{{{site} {gts}}}" for site, gts, pin in BOARDS[board]["cmacs"]) + "}\n")
         else:
             write_verilog(RoCEWideTop(dw=dw), os.path.join(out, name, "top.v"))
             with open(os.path.join(out, name, "clock.xdc"), "w") as f:
@@ -303,7 +327,9 @@ def write(out, names):
     with open(os.path.join(out, "run_eth.tcl"), "w") as f:
         f.write(ETH_TCL)
     with open(os.path.join(out, "run.sh"), "w") as f:
-        f.write(RUN.replace("{n}", str(len(names))).replace("{names}", " ".join(names)).replace("{part}", PART))
+        f.write(RUN.replace("{n}", str(len(names))).replace("{names}", " ".join(names)).replace("{part}", BOARDS[board]["part"]))
+    with open(os.path.join(out, "board.txt"), "w") as f:
+        f.write(board + "\n")
     os.chmod(os.path.join(out, "run.sh"), 0o755)
 
 def parse_timing(text):
@@ -373,6 +399,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out",     default="vivado_roce", help="Directory to write (or to parse).")
     p.add_argument("--configs", default="roce128_195,roce64_390", help="Configurations, comma separated: " + ", ".join(CONFIGS))
+    p.add_argument("--board",   default="u55c", choices=list(BOARDS), help="Board: device, and the MACs' sites and pins.")
     p.add_argument("--parse",   action="store_true", help="Read the reports of --out.")
     p.add_argument("--check",   action="store_true", help="With --parse: exit 1 unless every configuration of --out is routed with WNS >= 0.")
     a = p.parse_args()
@@ -398,7 +425,7 @@ def main():
                 sys.exit(1)
             print("MET: " + ", ".join(results))
     else:
-        write(a.out, a.configs.split(","))
+        write(a.out, a.configs.split(","), a.board)
         print(f"Wrote {a.out}: run {a.out}/run.sh on a host with Vivado, then --parse --out {a.out}.")
 
 if __name__ == "__main__":
