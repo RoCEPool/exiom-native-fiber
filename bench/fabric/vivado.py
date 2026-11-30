@@ -200,17 +200,32 @@ set jobs   [lindex $argv 2]
 set_param general.maxThreads $jobs
 create_project -in_memory -part $part
 file mkdir $name/ip
+# The valid values of a parameter of the IP: it tells them (in the log) when given one that is not.
+proc valid_values {ip param log} {
+  catch {set_property CONFIG.$param {none} $ip}
+  set f [open $log r]; set data [read $f]; close $f
+  set vals {}
+  foreach line [split $data "\n"] {
+    if {[string match "*($param)*Valid values are - *" $line]} {
+      set rest [string range $line [expr {[string first "Valid values are - " $line] + 19}] end]
+      set vals {}
+      foreach v [split $rest ","] { lappend vals [string trim $v] }
+    }
+  }
+  return $vals
+}
 set used_gt {}
 for {set i 0} {$i < 2} {incr i} {
   create_ip -name cmac_usplus -vendor xilinx.com -library ip -module_name cmac_usplus_$i -dir $name/ip
   set ip [get_ips cmac_usplus_$i]
   set_property -dict [list CONFIG.CMAC_CAUI4_MODE {1} CONFIG.NUM_LANES {4x25} CONFIG.USER_INTERFACE {AXIS} \
     CONFIG.GT_REF_CLK_FREQ {161.1328125} CONFIG.GT_DRP_CLK {100} CONFIG.ENABLE_AXI_INTERFACE {0}] $ip
-  # A CMAC site and GTs of its own: the first ones the IP offers that the other MAC does not use.
-  set cores [list_property_value CONFIG.CMAC_CORE_SELECT $ip]
+  # A CMAC site and GTs of its own: the first ones the IP offers that the other MAC does not use
+  # (the IP tells its valid values when given one that is not).
+  set cores [lsort [valid_values $ip CMAC_CORE_SELECT $name/vivado.log]]
   puts "CMAC sites: $cores"
   set_property CONFIG.CMAC_CORE_SELECT [lindex $cores $i] $ip
-  set gts [list_property_value CONFIG.GT_GROUP_SELECT $ip]
+  set gts [valid_values $ip GT_GROUP_SELECT $name/vivado.log]
   puts "GT groups for [lindex $cores $i]: $gts"
   foreach g $gts { if {[lsearch $used_gt $g] < 0} { set_property CONFIG.GT_GROUP_SELECT $g $ip; lappend used_gt $g; break } }
   puts "cmac_usplus_$i: [get_property CONFIG.CMAC_CORE_SELECT $ip] [get_property CONFIG.GT_GROUP_SELECT $ip]"
