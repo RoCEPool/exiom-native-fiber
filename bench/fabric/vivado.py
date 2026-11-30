@@ -80,6 +80,18 @@ wait
 echo "all finished $(date -u +%FT%TZ)" >> progress.txt
 """
 
+# Inputs of cmac_usplus (AXI4-Stream, no AXI4-Lite; Vivado 2025.2) that EthTop does not drive: 0
+# (the instantiation template lists them; one left open gets its logic trimmed in the GT wrapper,
+# and opt_design stops on a LUT with an input missing).
+CMAC_TIED = ["gt_loopback_in", "gtwiz_reset_tx_datapath", "gtwiz_reset_rx_datapath",
+    *[f"ctl_rx_check_{k}_{t}" for k in ("etype", "mcast", "opcode", "sa", "ucast") for t in ("gcp", "gpp", "pcp", "ppp")],
+    *[f"ctl_rx_enable_{t}" for t in ("gcp", "gpp", "pcp", "ppp")],
+    "ctl_rx_pause_ack", "ctl_rx_pause_enable", "ctl_rx_force_resync", "ctl_rx_test_pattern", "core_rx_reset",
+    "ctl_tx_send_idle", "ctl_tx_send_rfi", "ctl_tx_send_lfi", "ctl_tx_test_pattern", "core_tx_reset",
+    "ctl_tx_pause_enable", *[f"ctl_tx_pause_quanta{k}" for k in range(9)],
+    *[f"ctl_tx_pause_refresh_timer{k}" for k in range(9)], "ctl_tx_pause_req", "ctl_tx_resend_pause",
+    "tx_preamblein", "core_drp_reset", "drp_addr", "drp_di", "drp_en", "drp_we"]
+
 class EthTop:
     """The whole chip for timing: two 100G MACs (cmac_usplus IP, AXI4-Stream, 64 bytes at
     322 MHz, made by the Tcl script), the ports (exiom/eth_ports.py), the wide RoCE target at
@@ -157,7 +169,8 @@ class EthTop:
                         o_rx_axis_tkeep=rkeep,
                         o_tx_axis_tready=tx.ready, i_tx_axis_tvalid=tx.valid, i_tx_axis_tdata=tx.data,
                         i_tx_axis_tlast=tx.last, i_tx_axis_tkeep=tkeep, i_tx_axis_tuser=0,
-                        i_ctl_tx_enable=1, i_ctl_rx_enable=1,
+                        i_ctl_tx_enable=1, i_ctl_rx_enable=1, i_drp_clk=init_clk,
+                        **{f"i_{port}": 0 for port in CMAC_TIED},
                     )
 
                 # Configuration in: a shift register.
