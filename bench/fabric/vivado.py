@@ -28,11 +28,16 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 PART = "xcvu47p-fsvh2892-2-e"
 
-# Name: (bytes per beat, MHz). 200 Gb/s = 25 GB/s.
+# Name: (bytes per beat, MHz). 200 Gb/s = 25 GB/s. Out of context: the target alone. "eth": the
+# whole chip, the target behind two 100G MACs (CMAC hard blocks, GTY), see EthTop.
 CONFIGS = {
     "roce128_195": (128, 195.3125),
     "roce64_390":  (64,  390.625),
+    "eth128_195":  (128, 195.3125),
 }
+
+def is_eth(name):
+    return name.startswith("eth")
 
 TCL = """\
 set name   [lindex $argv 0]
@@ -67,11 +72,167 @@ which vivado > tool.txt 2>&1; vivado -version >> tool.txt 2>&1
 jobs=$(( $(nproc) / {n} )); [ $jobs -lt 1 ] && jobs=1
 for name in {names}; do
   (echo "$name started $(date -u +%FT%TZ)" >> progress.txt
-   vivado -mode batch -nojournal -log $name/vivado.log -source run.tcl -tclargs $name {part} $jobs > /dev/null 2>&1
+   tcl=run.tcl; case $name in eth*) tcl=run_eth.tcl;; esac
+   vivado -mode batch -nojournal -log $name/vivado.log -source $tcl -tclargs $name {part} $jobs > /dev/null 2>&1
    echo "$name finished $(date -u +%FT%TZ) rc=$?" >> progress.txt) &
 done
 wait
 echo "all finished $(date -u +%FT%TZ)" >> progress.txt
+"""
+
+class EthTop:
+    """The whole chip for timing: two 100G MACs (cmac_usplus IP, AXI4-Stream, 64 bytes at
+    322 MHz, made by the Tcl script), the ports (exiom/eth_ports.py), the wide RoCE target at
+    128 bytes in sys, a block RAM memory in place of the DRAM (WideMemory). The configuration
+    (queue pairs, regions, page table, pool answers) comes from a shift register fed by one pin,
+    and what the target gives out (pool requests, misses, counters) goes to one pin through a
+    XOR: none of it is constant, so none of the logic goes away. Pins: the GTs, their reference
+    clocks, sys_clk, init_clk (100 MHz, the MACs'), rst, cfg_in, obs."""
+    def __new__(cls, dw=128, qps=16, mrs=16, pt_entries=1024, window_bits=32, lines=4096):
+        from functools import reduce
+        from operator import xor, or_
+        from migen import ClockDomain, Signal, Record, Instance, Cat, Mux
+        from litex.gen import LiteXModule
+        from litex.soc.interconnect import stream
+        from exiom.eth_ports import EthPorts
+        from exiom.wide import WideMemory, beat_layout
+        from exiom.pool import pool_request_layout, pool_result_layout
+        from exiom.roce_wide import FabricRoCEWide
+
+        class _EthTop(LiteXModule):
+            def __init__(self):
+                self.cd_sys = cd_sys = ClockDomain("sys")
+                self.cd_eth0 = ClockDomain("eth0")
+                self.cd_eth1 = ClockDomain("eth1")
+                sys_clk  = Signal(name="sys_clk")
+                rst      = Signal(name="rst")
+                init_clk = Signal(name="init_clk")
+                cfg_in   = Signal(name="cfg_in")
+                obs      = Signal(name="obs")
+                self.comb += [cd_sys.clk.eq(sys_clk), cd_sys.rst.eq(rst)]
+                self.ios = {sys_clk, rst, init_clk, cfg_in, obs}
+
+                pool = Record([])
+                pool.sink   = stream.Endpoint(pool_request_layout(window_bits))
+                pool.source = stream.Endpoint(pool_result_layout())
+                self.mem  = mem  = WideMemory(lines, dw=dw, ports=1, latency=8)
+                self.roce = roce = FabricRoCEWide(mem.ports[0], pool, node_id=0, window_bits=window_bits,
+                    mac=0x020000e71000, ip=0x0a000001, dw=dw, qps=qps, mrs=mrs, pt_entries=pt_entries,
+                    page_bits=21, pmtu=4096, crc_impl="xor")
+                self.eth = eth = EthPorts(ports=2, pdw=64, dw=dw)
+                self.comb += [
+                    eth.source.connect(roce.sink),
+                    roce.source.connect(eth.sink),
+                ]
+
+                # MACs.
+                for i in range(2):
+                    rx, tx = eth.rx[i], eth.tx[i]
+                    usrclk  = Signal(name=f"eth{i}_clk")
+                    usr_rst = Signal(name=f"eth{i}_rst")
+                    rkeep   = Signal(64)
+                    tkeep   = Signal(64)
+                    one     = Signal(65)
+                    pins = {k: Signal(n, name=f"gt{i}_{k}") for k, n in
+                        (("rxp", 4), ("rxn", 4), ("txp", 4), ("txn", 4), ("refclk_p", 1), ("refclk_n", 1))}
+                    self.ios |= set(pins.values())
+                    self.comb += [
+                        getattr(self, f"cd_eth{i}").clk.eq(usrclk),
+                        getattr(self, f"cd_eth{i}").rst.eq(usr_rst),
+                        # Contiguous keep (ones from byte 0): the bytes are where its ones end,
+                        # found by its edge then an OR per bit (a few levels, at 322 MHz).
+                        rx.bytes.eq(Cat(*[reduce(or_, [rkeep[m - 1] & (~rkeep[m] if m < 64 else 1)
+                            for m in range(1, 65) if (m >> b) & 1]) for b in range(7)])),
+                        one.eq(1 << tx.bytes),
+                        tkeep.eq(Mux(tx.last, (one - 1)[:64], (1 << 64) - 1)),
+                    ]
+                    self.specials += Instance(f"cmac_usplus_{i}",
+                        i_gt_rxp_in=pins["rxp"], i_gt_rxn_in=pins["rxn"],
+                        o_gt_txp_out=pins["txp"], o_gt_txn_out=pins["txn"],
+                        i_gt_ref_clk_p=pins["refclk_p"], i_gt_ref_clk_n=pins["refclk_n"],
+                        i_init_clk=init_clk, i_sys_reset=rst,
+                        o_gt_txusrclk2=usrclk, i_rx_clk=usrclk,
+                        o_usr_tx_reset=usr_rst,
+                        o_rx_axis_tvalid=rx.valid, o_rx_axis_tdata=rx.data, o_rx_axis_tlast=rx.last,
+                        o_rx_axis_tkeep=rkeep,
+                        o_tx_axis_tready=tx.ready, i_tx_axis_tvalid=tx.valid, i_tx_axis_tdata=tx.data,
+                        i_tx_axis_tlast=tx.last, i_tx_axis_tkeep=tkeep, i_tx_axis_tuser=0,
+                        i_ctl_tx_enable=1, i_ctl_rx_enable=1,
+                    )
+
+                # Configuration in: a shift register.
+                ins = []
+                for r in (roce.qp_cfg, roce.mr_cfg, roce.pt_cfg, roce.dirty_cfg):
+                    ins += list(r.flatten())
+                ins += [pool.sink.ready, roce.miss.ready]
+                ins += [s for s in pool.source.flatten() if s is not pool.source.ready]
+                n = sum(len(x) for x in ins)
+                sr = Signal(n)
+                self.sync += sr.eq(Cat(cfg_in, sr[:-1]))
+                k = 0
+                for x in ins:
+                    self.comb += x.eq(sr[k:k + len(x)])
+                    k += len(x)
+
+                # What comes out: one pin.
+                outs = [s for s in pool.sink.flatten() if s is not pool.sink.ready]
+                outs += [s for s in roce.miss.flatten() if s is not roce.miss.ready]
+                outs += [pool.source.ready]
+                for name in ("rx_packets", "icrc_errors", "busy_drops", "acks", "naks", "fast_lines", "tx_beats",
+                             "packets", "misses"):
+                    outs.append(getattr(roce, name))
+                outs += eth.rx_frames + eth.rx_dropped + eth.tx_frames + [eth.misses]
+                bits = Cat(*outs)
+                # XOR in two register stages (a tree of LUTs in each).
+                w = (len(bits) + 63)//64
+                part = Signal(w)
+                self.sync += [part[j].eq(reduce(xor, [bits[b] for b in range(64*j, min(64*(j + 1), len(bits)))]))
+                    for j in range(w)]
+                self.sync += obs.eq(reduce(xor, [part[j] for j in range(w)]))
+
+        return _EthTop()
+
+ETH_TCL = """\
+# Whole chip: the two MACs (cmac_usplus IP) made here, then synthesis, placement, routing.
+set name   [lindex $argv 0]
+set part   [lindex $argv 1]
+set jobs   [lindex $argv 2]
+set_param general.maxThreads $jobs
+create_project -in_memory -part $part
+file mkdir $name/ip
+set used_gt {}
+for {set i 0} {$i < 2} {incr i} {
+  create_ip -name cmac_usplus -vendor xilinx.com -library ip -module_name cmac_usplus_$i -dir $name/ip
+  set ip [get_ips cmac_usplus_$i]
+  set_property -dict [list CONFIG.CMAC_CAUI4_MODE {1} CONFIG.NUM_LANES {4x25} CONFIG.USER_INTERFACE {AXIS} \
+    CONFIG.GT_REF_CLK_FREQ {161.1328125} CONFIG.GT_DRP_CLK {100} CONFIG.ENABLE_AXI_INTERFACE {0}] $ip
+  # A CMAC site and GTs of its own: the first ones the IP offers that the other MAC does not use.
+  set cores [list_property_value CONFIG.CMAC_CORE_SELECT $ip]
+  puts "CMAC sites: $cores"
+  set_property CONFIG.CMAC_CORE_SELECT [lindex $cores $i] $ip
+  set gts [list_property_value CONFIG.GT_GROUP_SELECT $ip]
+  puts "GT groups for [lindex $cores $i]: $gts"
+  foreach g $gts { if {[lsearch $used_gt $g] < 0} { set_property CONFIG.GT_GROUP_SELECT $g $ip; lappend used_gt $g; break } }
+  puts "cmac_usplus_$i: [get_property CONFIG.CMAC_CORE_SELECT $ip] [get_property CONFIG.GT_GROUP_SELECT $ip]"
+  generate_target all $ip
+  foreach f [glob -nocomplain $name/ip/cmac_usplus_$i/*.veo] { file copy -force $f $name/ }
+  synth_ip $ip
+}
+read_verilog $name/top.v
+synth_design -top top -part $part -flatten_hierarchy rebuilt
+read_xdc $name/clock.xdc
+report_utilization -file $name/synth_util.rpt
+report_timing_summary -max_paths 5 -file $name/synth_timing.rpt
+opt_design
+place_design
+phys_opt_design
+route_design
+phys_opt_design
+report_utilization -file $name/util.rpt
+report_timing_summary -max_paths 10 -file $name/timing.rpt
+report_timing -max_paths 1 -nworst 1 -sort_by slack -file $name/worst.rpt
+report_clock_interaction -file $name/clocks.rpt
+puts "DONE $name"
 """
 
 def write(out, names):
@@ -80,11 +241,25 @@ def write(out, names):
     for name in names:
         dw, mhz = CONFIGS[name]
         os.makedirs(os.path.join(out, name), exist_ok=True)
-        write_verilog(RoCEWideTop(dw=dw), os.path.join(out, name, "top.v"))
-        with open(os.path.join(out, name, "clock.xdc"), "w") as f:
-            f.write(f"create_clock -period {1000/mhz:.4f} -name sys_clk [get_ports sys_clk]\n")
+        if is_eth(name):
+            write_verilog(EthTop(dw=dw), os.path.join(out, name, "top.v"))
+            with open(os.path.join(out, name, "clock.xdc"), "w") as f:
+                f.write(f"create_clock -period {1000/mhz:.4f} -name sys_clk [get_ports sys_clk]\n"
+                        "create_clock -period 10.000 -name init_clk [get_ports init_clk]\n"
+                        "create_clock -period 6.206 -name gt0_ref [get_ports gt0_refclk_p]\n"
+                        "create_clock -period 6.206 -name gt1_ref [get_ports gt1_refclk_p]\n"
+                        # The ports cross with asynchronous FIFOs (Gray pointers, MultiReg).
+                        "set_clock_groups -asynchronous -group [get_clocks sys_clk] -group [get_clocks init_clk] "
+                        "-group [get_clocks -include_generated_clocks gt0_ref] "
+                        "-group [get_clocks -include_generated_clocks gt1_ref]\n")
+        else:
+            write_verilog(RoCEWideTop(dw=dw), os.path.join(out, name, "top.v"))
+            with open(os.path.join(out, name, "clock.xdc"), "w") as f:
+                f.write(f"create_clock -period {1000/mhz:.4f} -name sys_clk [get_ports sys_clk]\n")
     with open(os.path.join(out, "run.tcl"), "w") as f:
         f.write(TCL)
+    with open(os.path.join(out, "run_eth.tcl"), "w") as f:
+        f.write(ETH_TCL)
     with open(os.path.join(out, "run.sh"), "w") as f:
         f.write(RUN.replace("{n}", str(len(names))).replace("{names}", " ".join(names)).replace("{part}", PART))
     os.chmod(os.path.join(out, "run.sh"), 0o755)
@@ -136,8 +311,9 @@ def parse(out):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out",     default="vivado_roce", help="Directory to write (or to parse).")
-    p.add_argument("--configs", default=",".join(CONFIGS), help="Configurations, comma separated: " + ", ".join(CONFIGS))
+    p.add_argument("--configs", default="roce128_195,roce64_390", help="Configurations, comma separated: " + ", ".join(CONFIGS))
     p.add_argument("--parse",   action="store_true", help="Read the reports of --out.")
+    p.add_argument("--check",   action="store_true", help="With --parse: exit 1 unless every configuration of --out is routed with WNS >= 0.")
     a = p.parse_args()
     if a.parse:
         results = parse(a.out)
@@ -151,6 +327,12 @@ def main():
                 print(f"    worst path: {w['source']} -> {w['destination']} ({w['levels']}; {w['data_path']})")
         with open(os.path.join(a.out, "results.json"), "w") as f:
             json.dump(results, f, indent=2)
+        if a.check:
+            bad = [n for n, r in results.items() if r["stage"] != "routed" or not r.get("met")]
+            if bad or not results:
+                print("NOT MET: " + (", ".join(bad) if bad else "no results"))
+                sys.exit(1)
+            print("MET: " + ", ".join(results))
     else:
         write(a.out, a.configs.split(","))
         print(f"Wrote {a.out}: run {a.out}/run.sh on a host with Vivado, then --parse --out {a.out}.")
