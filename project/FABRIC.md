@@ -538,6 +538,9 @@ learned addresses for transmit), block RAM in place of the DRAM; placed and rout
 port to the target (93% of the delay in the routes); a register stage at the output of the ports
 and between the ports and the MACs closed it. Not in it yet: the PCIe and the DRAM controller.
 
+The board is the Alveo U55C (`PLATFORM.md`): runs from here on place the two MACs on the CMAC
+sites and GTs of its QSFP28 cages (CMACE4_X0Y3 and X0Y4), not the first ones the IP offers.
+
 The 128-byte target closes at the clock of 200 Gb/s with 13% to spare; its worst path is routing
 (5 levels, 89% of the delay in the routes). At 64 bytes the worst path is the address of the page
 table read of a write: the state of the decision to the block RAM address through the offset in
