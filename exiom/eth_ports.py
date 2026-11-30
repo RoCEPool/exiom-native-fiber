@@ -199,7 +199,7 @@ class EthPorts(LiteXModule):
         n = dw // pdw
         self.rx     = [stream.Endpoint(beat_layout(pdw)) for _ in range(ports)]
         self.tx     = [stream.Endpoint(beat_layout(pdw)) for _ in range(ports)]
-        self.source = source = stream.Endpoint(beat_layout(dw))
+        self.source = stream.Endpoint(beat_layout(dw))
         self.sink   = sink   = stream.Endpoint(beat_layout(dw))
         self.rx_frames  = []
         self.rx_dropped = []
@@ -226,6 +226,11 @@ class EthPorts(LiteXModule):
             self.rx_frames.append(rp.frames)
             self.rx_dropped.append(rp.dropped)
 
+        # The frames of the ports, then a register stage to the target (the ports' MACs can sit
+        # far from it on the chip: the route is a cycle of its own).
+        source = stream.Endpoint(beat_layout(dw))
+        self.submodules.rx_stage = rx_stage = stream.Buffer(beat_layout(dw))
+        self.comb += [source.connect(rx_stage.sink), rx_stage.source.connect(self.source)]
         cur  = Signal(pbits)
         busy = Signal()
         nxt  = Signal(pbits)

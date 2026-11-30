@@ -103,7 +103,7 @@ class EthTop:
     def __new__(cls, dw=128, qps=16, mrs=16, pt_entries=1024, window_bits=32, lines=4096):
         from functools import reduce
         from operator import xor, or_
-        from migen import ClockDomain, Signal, Record, Instance, Cat, Mux
+        from migen import ClockDomain, ClockDomainsRenamer, Signal, Record, Instance, Cat, Mux
         from litex.gen import LiteXModule
         from litex.soc.interconnect import stream
         from exiom.eth_ports import EthPorts
@@ -148,13 +148,26 @@ class EthTop:
                     pins = {k: Signal(n, name=f"gt{i}_{k}") for k, n in
                         (("rxp", 4), ("rxn", 4), ("txp", 4), ("txn", 4), ("refclk_p", 1), ("refclk_n", 1))}
                     self.ios |= set(pins.values())
+                    # Registers between the ports and the MAC both ways (the MAC's AXI4-Stream
+                    # side has logic of its own on them).
+                    r_valid, r_data, r_last, r_keep = Signal(), Signal(512), Signal(), Signal(64)
+                    t_buf = ClockDomainsRenamer(f"eth{i}")(stream.Buffer([("data", 512), ("keep", 64)]))
+                    self.add_module(name=f"tx_mac{i}", module=t_buf)
+                    eth_sync = getattr(self.sync, f"eth{i}")
+                    eth_sync += [rx.valid.eq(r_valid), rx.data.eq(r_data), rx.last.eq(r_last)]
+                    self.comb += [
+                        t_buf.sink.valid.eq(tx.valid), t_buf.sink.data.eq(tx.data), t_buf.sink.last.eq(tx.last),
+                        t_buf.sink.keep.eq(tkeep), tx.ready.eq(t_buf.sink.ready),
+                    ]
                     self.comb += [
                         getattr(self, f"cd_eth{i}").clk.eq(usrclk),
                         getattr(self, f"cd_eth{i}").rst.eq(usr_rst),
-                        # Contiguous keep (ones from byte 0): the bytes are where its ones end,
-                        # found by its edge then an OR per bit (a few levels, at 322 MHz).
-                        rx.bytes.eq(Cat(*[reduce(or_, [rkeep[m - 1] & (~rkeep[m] if m < 64 else 1)
-                            for m in range(1, 65) if (m >> b) & 1]) for b in range(7)])),
+                    ]
+                    # Contiguous keep (ones from byte 0): the bytes are where its ones end, found
+                    # by its edge then an OR per bit (a few levels, at 322 MHz).
+                    eth_sync += rx.bytes.eq(Cat(*[reduce(or_, [rkeep[m - 1] & (~rkeep[m] if m < 64 else 1)
+                            for m in range(1, 65) if (m >> b) & 1]) for b in range(7)]))
+                    self.comb += [
                         one.eq(1 << tx.bytes),
                         tkeep.eq(Mux(tx.last, (one - 1)[:64], (1 << 64) - 1)),
                     ]
@@ -165,10 +178,11 @@ class EthTop:
                         i_init_clk=init_clk, i_sys_reset=rst,
                         o_gt_txusrclk2=usrclk, i_rx_clk=usrclk,
                         o_usr_tx_reset=usr_rst,
-                        o_rx_axis_tvalid=rx.valid, o_rx_axis_tdata=rx.data, o_rx_axis_tlast=rx.last,
+                        o_rx_axis_tvalid=r_valid, o_rx_axis_tdata=r_data, o_rx_axis_tlast=r_last,
                         o_rx_axis_tkeep=rkeep,
-                        o_tx_axis_tready=tx.ready, i_tx_axis_tvalid=tx.valid, i_tx_axis_tdata=tx.data,
-                        i_tx_axis_tlast=tx.last, i_tx_axis_tkeep=tkeep, i_tx_axis_tuser=0,
+                        o_tx_axis_tready=t_buf.source.ready, i_tx_axis_tvalid=t_buf.source.valid,
+                        i_tx_axis_tdata=t_buf.source.data, i_tx_axis_tlast=t_buf.source.last,
+                        i_tx_axis_tkeep=t_buf.source.keep, i_tx_axis_tuser=0,
                         i_ctl_tx_enable=1, i_ctl_rx_enable=1, i_drp_clk=init_clk,
                         **{f"i_{port}": 0 for port in CMAC_TIED},
                     )
@@ -276,10 +290,10 @@ def write(out, names):
                         "create_clock -period 10.000 -name init_clk [get_ports init_clk]\n"
                         "create_clock -period 6.206 -name gt0_ref [get_ports gt0_refclk_p]\n"
                         "create_clock -period 6.206 -name gt1_ref [get_ports gt1_refclk_p]\n"
-                        # The ports cross with asynchronous FIFOs (Gray pointers, MultiReg).
-                        "set_clock_groups -asynchronous -group [get_clocks sys_clk] -group [get_clocks init_clk] "
-                        "-group [get_clocks -include_generated_clocks gt0_ref] "
-                        "-group [get_clocks -include_generated_clocks gt1_ref]\n")
+                        # The ports cross with asynchronous FIFOs (Gray pointers, MultiReg): sys
+                        # is asynchronous to every other clock (the GTs' clocks are named by the IP).
+                        "set_clock_groups -asynchronous -group [get_clocks sys_clk] "
+                        "-group [get_clocks -filter {NAME != sys_clk}]\n")
         else:
             write_verilog(RoCEWideTop(dw=dw), os.path.join(out, name, "top.v"))
             with open(os.path.join(out, name, "clock.xdc"), "w") as f:
