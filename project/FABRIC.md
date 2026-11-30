@@ -513,6 +513,21 @@ the region, page table entry) and the state of a queue pair. This Yosys maps no 
 this family (adders and comparators as LUTs), so paths with arithmetic count more levels than on
 the device; the clock is Vivado's to tell.
 
+Vivado timing (`bench/fabric/vivado.py`; Vivado 2025.2 on the AWS FPGA Developer AMI, run by
+rocepool-fs's aws-test workflow in its vivado mode; xcvu47p-fsvh2892-2-e, the device of the AWS F2
+instances, UltraScale+ like the VU13P; the target alone, out of context, 16 queue pairs, routed):
+
+| Configuration | Clock asked | WNS | Clock reached | Gb/s at it | LUT | FF | Block RAM |
+|---|---|---|---|---|---|---|---|
+| 128-byte beats | 195.3 MHz | +0.587 ns (met) | 220.6 MHz | 225.9 | 34512 | 23037 | 62 |
+| 64-byte beats | 390.6 MHz | -0.792 ns | 298.3 MHz | 152.7 | 23028 | 17249 | 33 |
+
+The 128-byte target closes at the clock of 200 Gb/s with 13% to spare; its worst path is routing
+(5 levels, 89% of the delay in the routes). At 64 bytes the worst path is the address of the page
+table read of a write: the state of the decision to the block RAM address through the offset in
+the region (14 levels, 6 of them carries). The MAC, the PCIe and the ports of the target are not
+in this: with them the margin is what tells.
+
 200 Gb/s is 25 GB/s: 64 bytes per cycle at 390 MHz, or 128 bytes per cycle at 195 MHz. The
 clock reached is the implementation's (Vivado); the simulation gives bytes per cycle. The fast
 path needs the page here: pages of other memory servers go through the fabric, whose links carry
