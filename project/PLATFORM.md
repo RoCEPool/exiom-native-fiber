@@ -40,6 +40,26 @@ carry over. `--board any` keeps the earlier placement (the first sites the IP of
 - Bitstreams for the card itself (not the timing runs) need the board files
   (`au55c_boardfiles`) and the board's XDC.
 
+## Emulated cluster
+
+`bench/u55c_emu/` runs the cluster without the cards, for the functional tests (here and on cloud
+instances, where there is no U55C and no RoCE card to cable point to point):
+
+- `emulator.py`: a memory server. Its U55C (`card.py`: `EthPorts` and `FabricRoCEWide` at 128
+  bytes, `FabricHost`, the HBM as a smaller `WideMemory`) runs in a Migen simulation, about a
+  thousand cycles a second: the same gateware as the card, slowly. The host software runs as on
+  the card, through its registers and DMA: the memory tiers in front of an NVMe image, the
+  journal, the connection exchange on TCP.
+- `gpu_node.py`: a GPU server: a dual-port RoCEv2 requester in software (in place of the
+  commercial card) and the client of the pool, with a primary and a backup memory server.
+- `links.py`: the cables: UDP between processes or hosts, or the frames of a network interface.
+- `test/test_u55c_cluster.py`: two memory servers and two GPU servers, crossed primary and
+  backup, on one host: one address space, failover with a memory server killed, recovery from
+  the journal and NVMe.
+
+What it does not tell: speed (the Vivado runs tell the clock; the card, the rate), and the
+commercial card's own behavior (the requester here is a model).
+
 ## Not settled yet
 
 - The server the cards go in (AUX power and airflow for a passive 150 W card; the U55C is not on
