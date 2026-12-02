@@ -180,7 +180,8 @@ class TxPort(LiteXModule):
             down.sink.last.eq(sink.last),
             down.sink.bytes.eq(sink.bytes),
             sink.ready.eq(down.sink.ready & go),
-            tokens.ready.eq(~mid & sink.valid & down.sink.ready),
+            # The token is taken with the first beat of its frame (not before: it would be lost).
+            tokens.ready.eq(~mid & go & sink.valid & down.sink.ready),
             down.source.connect(source),
         ]
         self.sync += If(sink.valid & sink.ready,

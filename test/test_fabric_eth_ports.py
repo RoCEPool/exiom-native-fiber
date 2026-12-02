@@ -164,5 +164,24 @@ class TestEthPorts(unittest.TestCase):
         self.assertEqual(h.tx_got[1], want1)
         self.assertEqual(h.gaps, 0)
 
+    def test_transmit_short(self):
+        # Frames of one beat (an ACK of the target: 62 bytes), each alone, the MAC always ready:
+        # the beat crosses as soon as its token, which must not be taken before the beat is.
+        rng = random.Random(4)
+        dut = EthPorts()
+        h = Harness(dut, rng)
+        learn0 = [frame(rng, 0x02, 0xa0, 64)]
+        tx = [frame(rng, 0xa0, 0x02, s) for s in (62, 60, 64, 62, 100, 62)]
+
+        def spaced(frames, cycles):
+            for f in frames:
+                for _ in range(cycles):
+                    yield
+                yield from h.target_tx([f])
+
+        run_simulation(dut, {"sys": [h.target(), spaced(tx, 150), h.stop_after(1500)],
+            "eth0": [h.mac_rx(0, learn0), h.mac_tx(0)], "eth1": [h.mac_tx(1)]}, clocks=CLOCKS)
+        self.assertEqual(h.tx_got[0], tx)
+
 if __name__ == "__main__":
     unittest.main()
