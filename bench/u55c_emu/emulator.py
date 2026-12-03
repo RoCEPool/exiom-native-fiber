@@ -267,6 +267,9 @@ class Emulator:
 
     def run(self):
         from test.fabric_sim import run_simulation
+        # The simulation holds the interpreter all the time: hand it to the threads of the
+        # connection exchange every 0.5 ms rather than 5 ms, or each request waits seconds.
+        sys.setswitchinterval(0.0005)
         run_simulation(self.card, {"sys": [self._host()], "eth0": [self._port(0)], "eth1": [self._port(1)]},
             clocks={"sys": 10, "eth0": 6, "eth1": 6})
         if self.tcp is not None:
