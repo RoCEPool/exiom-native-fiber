@@ -773,7 +773,8 @@ class FabricRoCEWide(LiteXModule):
         # READ contexts: the next queue pair to answer (round robin from the last one).
         rc_any  = Signal()
         rr      = Signal(qp_bits)
-        sel     = Signal(qp_bits)
+        sel     = Signal(qp_bits)   # The next queue pair to answer, from the contexts now...
+        sel_r   = Signal(qp_bits)   # ... and a cycle later (RSTEP uses it: off the path of the contexts).
         rmsn    = Signal(24)
         turn    = Signal()   # A packet was taken: a response packet next, if any.
         step_ok = Signal()   # Room for a response packet (transmit queue, mover).
@@ -785,6 +786,7 @@ class FabricRoCEWide(LiteXModule):
             Case(rr, {r: [If(rc[0]["v"][(r + 1 + k) % qps], sel.eq((r + 1 + k) % qps)) for k in reversed(range(qps))]
                       for r in range(qps)}),
         ]
+        self.sync += sel_r.eq(sel)
 
         self.fsm = fsm = FSM(reset_state="IDLE")
         # Idle (the memory tier evicts a page then): no packet being done with or queued but one
@@ -1040,11 +1042,16 @@ class FabricRoCEWide(LiteXModule):
                    Mux(lastr, ROCE_READ_RESP_LAST, ROCE_READ_RESP_MID)))),
         ]
         fsm.act("RSTEP",
-            NextValue(cq, sel), NextValue(rr, sel),
-            NextValue(cva, rc[0]["va"][sel]), NextValue(cmr, rc[0]["mr"][sel]),
-            NextValue(rleft, rc[0]["left"][sel]), NextValue(rpsn, rc[0]["psn"][sel]),
-            NextValue(rmsn, rc[0]["msn"][sel]), NextValue(rfirst, rc[0]["first"][sel]),
-            NextState("READ-NEXT")
+            # sel_r: chosen in IDLE (the contexts as they were then; one gone since: back to IDLE).
+            If(rc[0]["v"][sel_r],
+                NextValue(cq, sel_r), NextValue(rr, sel_r),
+                NextValue(cva, rc[0]["va"][sel_r]), NextValue(cmr, rc[0]["mr"][sel_r]),
+                NextValue(rleft, rc[0]["left"][sel_r]), NextValue(rpsn, rc[0]["psn"][sel_r]),
+                NextValue(rmsn, rc[0]["msn"][sel_r]), NextValue(rfirst, rc[0]["first"][sel_r]),
+                NextState("READ-NEXT")
+            ).Else(
+                NextState("IDLE")
+            )
         )
         fsm.act("READ-NEXT",
             pva.eq(cva), pmr.eq(cmr), plen.eq(pk),
