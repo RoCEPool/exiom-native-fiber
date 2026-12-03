@@ -33,7 +33,7 @@ log() { echo "[$(date +%T)] $*" | tee -a "$OUT/setup.log"; }
 GPU_IFS="g1a g1b g2a g2b"
 cleanup() {
     for ms in ms1 ms2; do
-        [ -f "$OUT/$ms.pid" ] && kill "$(cat "$OUT/$ms.pid")" 2>/dev/null
+        pkill -f "emulator.py.*--state $OUT/$ms" 2>/dev/null
         ip netns del $ms 2>/dev/null
     done
     for g in $GPU_IFS; do rdma link del rxe_$g 2>/dev/null; ip link del $g 2>/dev/null; done
@@ -78,20 +78,26 @@ cable 4 g2b ms1 1
 rdma link show | tee -a "$OUT/setup.log"
 
 json() { "$PY" -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
+q() { "$PY" -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$1"; }
+# The commands have the forms of the cloud run (rocepool-fs's tools/aws_u55c.py, over SSH), each
+# through a second shell ("remote") whose output pipes behave as an SSH session's: a start that
+# leaves anything holding them never returns.
+REMOTE="bash -c"
 ms_entry() { # memory server, card MAC
     local ms=$1 mac=$2 n=${1#ms}
-    local start="ip netns exec $ms setsid $PY -u $HERE/emulator.py --mac $mac --ip 10.255.0.$n \
+    local start="cd $HERE; nohup ip netns exec $ms setsid $PY -u emulator.py --mac $mac --ip 10.255.0.$n \
 --link eni:p0 --link eni:p1 --state $OUT/$ms --port 7471 --listen 192.168.20$n.2 \
---region-bytes $((1 << 20)) --hbm-bytes $((256 << 10)) > $OUT/$ms.out 2>> $OUT/$ms.err & echo \$! > $OUT/$ms.pid"
-    printf '"%s": {"start": %s, "ready": %s, "alive": %s}' $ms "$(json "$start")" \
-        "$(json "grep ready $OUT/$ms.out")" "$(json "kill -0 \$(cat $OUT/$ms.pid)")"
+--region-bytes $((1 << 20)) --hbm-bytes $((256 << 10)) > $OUT/$ms.out 2>> $OUT/$ms.err < /dev/null & echo \$! > $OUT/$ms.pid"
+    printf '"%s": {"start": %s, "ready": %s, "alive": %s}' $ms "$(json "$REMOTE $(q "$start")")" \
+        "$(json "$REMOTE $(q "grep ready $OUT/$ms.out 2>/dev/null")")" \
+        "$(json "$REMOTE $(q "pgrep -f '[e]mulator.py.*--state $OUT/$ms' > /dev/null")")"
 }
 cat > "$OUT/config.json" <<EOF
 {"memory_servers": {$(ms_entry ms1 02:00:00:e7:10:01), $(ms_entry ms2 02:00:00:e7:10:02)},
  "gpus": {
-  "gpu1": {"run": "", "python": "$PY", "node": "$HERE/rxe_node.py",
+  "gpu1": {"run": "$REMOTE", "remote": true, "python": "$PY", "node": "$HERE/rxe_node.py",
            "paths": ["rxe_g1a@192.168.201.2:7471#0", "rxe_g1b@192.168.202.2:7471#1"]},
-  "gpu2": {"run": "", "python": "$PY", "node": "$HERE/rxe_node.py",
+  "gpu2": {"run": "$REMOTE", "remote": true, "python": "$PY", "node": "$HERE/rxe_node.py",
            "paths": ["rxe_g2a@192.168.202.2:7471#0", "rxe_g2b@192.168.201.2:7471#1"]}}}
 EOF
 "$PY" -c "import json; json.load(open('$OUT/config.json'))" || { log "Bad configuration"; exit 1; }

@@ -81,20 +81,31 @@ class Runner:
         self.steps.flush()
 
     def sh(self, command, timeout=None):
-        return subprocess.run(command, shell=True, capture_output=True, text=True,
-            timeout=timeout or self.timeout)
+        """Runs a shell command; on its timeout the whole process group goes (an SSH session or a
+        process left holding the output would otherwise keep this waiting)."""
+        p = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True)
+        try:
+            out, err = p.communicate(timeout=timeout or self.timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, 9)
+            out, err = p.communicate()
+            return subprocess.CompletedProcess(command, 124, out, (err or "") + "\n[timed out]")
+        return subprocess.CompletedProcess(command, p.returncode, out, err)
 
     def start(self, name, recovered=None):
         ms = self.c["memory_servers"][name]
-        self.sh(ms["start"])
+        r = self.sh(ms["start"], timeout=120) # Must return at once, the emulator left running.
+        if r.returncode != 0:
+            return dict(error=f"start: exit {r.returncode}: {(r.stderr or r.stdout).strip()[-400:]}"), False
         end = time.monotonic() + 900
         while time.monotonic() < end:
-            r = self.sh(ms["ready"]).stdout.strip()
+            r = self.sh(ms["ready"], timeout=60).stdout.strip()
             if r:
                 ready = json.loads(r.splitlines()[-1])
                 ok = recovered is None or ready.get("recovered") == recovered
                 return ready, ok
-            if self.sh(ms["alive"]).returncode != 0:
+            if self.sh(ms["alive"], timeout=60).returncode != 0:
                 return dict(error="exited before ready"), False
             time.sleep(2)
         return dict(error="not ready in 900 s"), False
@@ -103,7 +114,7 @@ class Runner:
         ms = self.c["memory_servers"][name]
         end = time.monotonic() + 120
         while time.monotonic() < end:
-            if self.sh(ms["alive"]).returncode != 0:
+            if self.sh(ms["alive"], timeout=60).returncode != 0:
                 return True
             time.sleep(1)
         return False
