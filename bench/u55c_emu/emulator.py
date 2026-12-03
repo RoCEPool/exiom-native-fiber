@@ -126,6 +126,16 @@ class EmuManager(ConnectionManager):
     def _op_card(self, m):
         return self.run(self.emulator.status())
 
+    def _op_connect(self, m):
+        # A client names the card port it is cabled to ("port"): when that port takes the
+        # address of its interface (an eni: link), the client sends to that address.
+        r = ConnectionManager._op_connect(self, m)
+        link = self.emulator.links[m["port"]] if "port" in m else None
+        own  = getattr(link, "own", None)
+        if own is not None:
+            r["mac"], r["ip"] = own
+        return r
+
     def _op_crash(self, m):
         # A power loss: gone at once, nothing flushed (the reply never comes).
         os._exit(1)
@@ -282,7 +292,8 @@ def main():
     p.add_argument("--flush-every",  type=float, default=0.0, help="Seconds between flushes (0: on demand).")
     a = p.parse_args()
     assert len(a.link) == 2, "Two cables: --link for port 0, then port 1."
-    emu = Emulator(parse_mac(a.mac), parse_ip(a.ip), [open_link(s) for s in a.link], a.state,
+    card = (parse_mac(a.mac), parse_ip(a.ip))
+    emu = Emulator(card[0], card[1], [open_link(s, card) for s in a.link], a.state,
         port=a.port, host=a.listen, region_bytes=a.region_bytes, hbm_bytes=a.hbm_bytes,
         flush_every=a.flush_every)
     def announce():

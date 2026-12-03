@@ -5,14 +5,15 @@
 # Copyright (c) 2026 RoCEPool
 # SPDX-License-Identifier: Apache-2.0
 #
-# The U55C emulator against the RoCE stack of Linux (rxe), on one host (root): a memory server
-# (in a network namespace) whose two card ports are cabled to two ports of the host, each with
-# its rxe device: the two GPU servers' ports. They use ibverbs (rxe_node.py), as with a commercial
-# RoCE card. (rxe stays in the root namespace, where its UDP socket is.)
+# The U55C emulator against the RoCE stack of Linux (rxe), on one host (root), cabled as on cloud
+# instances: a memory server (in a network namespace) whose two card ports take the address of
+# their interfaces (eni: links), cabled to two ports of the host, each with its rxe device: the two
+# GPU servers' ports. They use ibverbs (rxe_node.py), as with a commercial RoCE card. (rxe stays in
+# the root namespace, where its UDP socket is.)
 #
-#   namespace ms: emulator.py, card ports on ms0 and ms1 (raw frames), TCP on 192.168.200.2:7471
-#   root: g0 10.0.1.2 (rxe0) -- ms0, g1 10.0.1.3 (rxe1) -- ms1; the card 10.0.1.1 through g0 for
-#         traffic from 10.0.1.2 and through g1 from 10.0.1.3 (policy routing)
+#   namespace ms: emulator.py; card port 0 on ms0 10.0.1.11, port 1 on ms1 10.0.2.12 (the
+#                 kernel answers ARP, drops UDP 4791); TCP on 192.168.200.2:7471
+#   root: g0 10.0.1.2 (rxe0) -- ms0, g1 10.0.2.3 (rxe1) -- ms1
 #
 # Checked: WRITE and READ through each port (one and several packets, a page miss first, a value
 # shorter than a line), and values written through one port read through the other. Exit 0 when
@@ -25,7 +26,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 PY=${PYTHON:-python3}
 OUT=${1:-/tmp/rxe_cluster}
 CARD_MAC=02:00:00:e7:10:01
-CARD_IP=10.0.1.1
+CARD_IP=10.255.0.1   # Inside the card only: the ports go out with their interfaces' addresses.
 mkdir -p "$OUT"
 log() { echo "[$(date +%T)] $*" | tee -a "$OUT/steps.log"; }
 
@@ -34,7 +35,6 @@ cleanup() {
     rdma link del rxe0 2>/dev/null; rdma link del rxe1 2>/dev/null
     ip netns del ms 2>/dev/null
     ip link del g0 2>/dev/null; ip link del g1 2>/dev/null; ip link del mm 2>/dev/null
-    ip rule del from 10.0.1.2 table 101 2>/dev/null; ip rule del from 10.0.1.3 table 102 2>/dev/null
 }
 trap cleanup EXIT
 cleanup
@@ -51,26 +51,25 @@ ip link add mm type veth peer name mmn netns ms
 ip addr add 192.168.200.1/24 dev mm; ip link set mm up
 ip netns exec ms ip addr add 192.168.200.2/24 dev mmn
 ip netns exec ms ip link set mmn up
-sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0
+ip netns exec ms iptables -A INPUT -p udp --dport 4791 -j DROP
 for p in 0 1; do
+    n=$((p + 1))
     ip link add g$p type veth peer name ms$p netns ms
     ip netns exec ms sysctl -qw net.ipv6.conf.ms$p.disable_ipv6=1
-    ip netns exec ms ip link set ms$p mtu 1500 promisc on up
     ip netns exec ms ethtool -K ms$p tx off rx off tso off gso off gro off >/dev/null 2>&1
-    sysctl -qw net.ipv6.conf.g$p.disable_ipv6=1 net.ipv4.conf.g$p.rp_filter=0
+    ip netns exec ms ip link set ms$p mtu 1500 up
+    ip netns exec ms ip addr add 10.0.$n.1$n/24 dev ms$p
+    sysctl -qw net.ipv6.conf.g$p.disable_ipv6=1
     offloads_off g$p
     ip link set g$p mtu 1500 up
-    ip addr add 10.0.1.$((p + 2))/32 dev g$p
-    ip rule add from 10.0.1.$((p + 2)) table $((101 + p))
-    ip route add $CARD_IP/32 dev g$p table $((101 + p))
-    ip neigh replace $CARD_IP lladdr $CARD_MAC dev g$p nud permanent
+    ip addr add 10.0.$n.$((p + 2))/24 dev g$p
     rdma link add rxe$p type rxe netdev g$p
 done
 rdma link show | tee -a "$OUT/steps.log"
 ip rule show >> "$OUT/steps.log"
 
 log "Starting the emulator"
-ip netns exec ms "$PY" -u "$HERE/emulator.py" --mac $CARD_MAC --ip $CARD_IP --link raw:ms0 --link raw:ms1 \
+ip netns exec ms "$PY" -u "$HERE/emulator.py" --mac $CARD_MAC --ip $CARD_IP --link eni:ms0 --link eni:ms1 \
     --state "$OUT/ms1" --port 7471 --listen 192.168.200.2 --region-bytes $((1 << 20)) \
     --hbm-bytes $((256 << 10)) > "$OUT/emulator.out" 2> "$OUT/emulator.err" &
 EMU=$!
@@ -82,9 +81,9 @@ done
 grep -q '"ready"' "$OUT/emulator.out" || { log "Emulator did not start"; tail -30 "$OUT/emulator.err"; exit 1; }
 log "Emulator ready: $(cat "$OUT/emulator.out")"
 
-node() { # gpu, dev, ops
+node() { # gpu, dev, ops (gpu N is cabled to card port N-1)
     log "gpu$1 ($2): $3"
-    "$PY" -u "$HERE/rxe_node.py" --dev $2 --server 192.168.200.2:7471 --ops "$3" \
+    "$PY" -u "$HERE/rxe_node.py" --dev $2 --port $(($1 - 1)) --server 192.168.200.2:7471 --ops "$3" \
         2>&1 | tee -a "$OUT/gpu$1.log"
     return ${PIPESTATUS[0]}
 }

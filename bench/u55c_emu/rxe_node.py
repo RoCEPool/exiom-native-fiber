@@ -82,7 +82,7 @@ def ipv4_gid(value):
     return "0000:0000:0000:0000:0000:ffff:%04x:%04x" % (value >> 16, value & 0xffff)
 
 class RxeNode:
-    def __init__(self, dev, server, tenant="default", size=1 << 16, timeout=18, retry_cnt=7):
+    def __init__(self, dev, server, tenant="default", size=1 << 16, timeout=18, retry_cnt=7, port=None):
         self.dev = dev
         self.ctx = Context(name=dev)
         self.pd  = PD(self.ctx)
@@ -98,8 +98,9 @@ class RxeNode:
         # The UDP source port rxe uses for the queue pair (as the kernel computes it); the target
         # answers to the RoCE port whatever this is.
         sport = 0xc000 | (self.qp.qp_num & 0x3fff)
+        extra = {} if port is None else dict(port=port)
         r = self.request(op="connect", qpn=self.qp.qp_num, psn=self.psn, mac=self.mac,
-            ip=ip_int(self.ip), sport=sport)
+            ip=ip_int(self.ip), sport=sport, **extra)
         self.target = r
         gr = GlobalRoute(dgid=GID(ipv4_gid(r["ip"])), sgid_index=self.gid_index,
             hop_limit=64)
@@ -162,9 +163,10 @@ def main():
     p.add_argument("--server", required=True, help="HOST:PORT of the memory server's connection exchange.")
     p.add_argument("--tenant", default="default")
     p.add_argument("--ops",    required=True, help="put:KEY:SIZE,get:KEY:SIZE,...")
+    p.add_argument("--port",   type=int, default=None, help="Card port this device is cabled to.")
     a = p.parse_args()
     host, port = a.server.rsplit(":", 1)
-    node = RxeNode(a.dev, (host, int(port)), a.tenant)
+    node = RxeNode(a.dev, (host, int(port)), a.tenant, port=a.port)
     print(json.dumps(dict(dev=a.dev, netdev=node.netdev, ip=node.ip, qpn=node.qp.qp_num,
         target_qpn=node.target["qpn"], pmtu=node.target["pmtu"])), flush=True)
     ok = True
