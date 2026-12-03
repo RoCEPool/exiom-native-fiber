@@ -69,6 +69,33 @@ instances, where there is no U55C and no RoCE card to cable point to point):
 What it does not tell: speed (the Vivado runs tell the clock; the card, the rate), and a
 commercial card's own behavior beyond what rxe shows.
 
+## Bandwidth (cycle by cycle)
+
+`bench/u55c_emu/bandwidth.py`: the card's gateware with both 100G ports at line rate (the CMACs'
+322.265625 MHz sides, 100 Gb/s on the wire with FCS, preamble and gap), the target at 195.3125 MHz;
+the requesters model the GPU servers' RoCE cards (4 queue pairs per port, 64 KiB messages, path
+MTU 4096). Goodput is payload per second of card time over 120 us after 30 us of warm-up (WRITE:
+the lines the card wrote into the HBM; READ: the responses received). Results of 2026-12-03:
+
+| Case | Goodput | Notes |
+|---|---|---|
+| WRITE, all pages resident | 196.0 Gb/s (98.0 per port) | 98% of the wire; no drops, receive buffers never above one frame |
+| WRITE, 1% of pages out (2 us to bring one in) | 195.2 Gb/s | 6 misses, recovered by sequence NAKs |
+| WRITE, 10% out | 187.8 Gb/s | 34 misses; message latency p99 26 us (21 us without) |
+| READ, 2 in flight per queue pair, 4 slots | 104.0 Gb/s (85 + 19) | 35 requests dropped (slots full), requesters wait for their timeout |
+| READ, 1 in flight per queue pair | 116.9 Gb/s | |
+| READ, 16 slots | 124.3 Gb/s (62 + 62) | no drops; still far from 200 |
+| Half WRITE, half READ | 130.7 Gb/s (WRITE 15) | 634 WRITE packets dropped |
+
+No data errors in any case (READ payloads compared with the HBM; WRITE data in the HBM at the end).
+
+WRITE reaches line rate. READ does not: the target answers one READ at a time, all the responses
+of a message to the same port, so its responses go at about the rate of one port; and while it
+queues them it takes no other packet, so its receive slots fill and the packets behind are dropped
+(the WRITEs of the mixed case). The fix is in the target: READ responses of several messages
+interleaved packet by packet (across the ports), with READ requests waiting in a queue of their
+own rather than in the receive slots.
+
 ## Not settled yet
 
 - The server the cards go in (AUX power and airflow for a passive 150 W card; the U55C is not on
