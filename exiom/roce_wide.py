@@ -787,8 +787,12 @@ class FabricRoCEWide(LiteXModule):
         ]
 
         self.fsm = fsm = FSM(reset_state="IDLE")
+        # Idle (the memory tier evicts a page then): no packet being done with or queued but one
+        # waiting for its queue pair's READs, the mover done, nothing being sent. A READ context
+        # is no memory access in flight: it looks its page up again at each of its steps.
+        defer = Signal()
         self.comb += [
-            self.idle.eq(fsm.ongoing("IDLE") & ~e.valid & ~obuf.source.valid & ~rc_any &
+            self.idle.eq(fsm.ongoing("IDLE") & (~e.valid | defer) & m_idle & ~obuf.source.valid &
                 ~reduce(or_, [st.valid for st in stages[1:]])),
             rd_slot.eq(rslot),
         ]
@@ -804,7 +808,6 @@ class FabricRoCEWide(LiteXModule):
         fsm.act("CHECK",
             NextState("DECIDE")
         )
-        defer = Signal()
         self.comb += defer.eq(qok & rc[0]["v"][q] & ~(rd & inorder & ~rc[1]["v"][q]))
         def rc_push(k, qi, psn, msn):
             c = rc[k]
