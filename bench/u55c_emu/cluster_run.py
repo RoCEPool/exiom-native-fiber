@@ -18,6 +18,7 @@ Configuration (JSON):
                                 "ready": "<shell: print the emulator's ready line, if any>",
                                 "alive": "<shell: exit 0 while the emulator runs>"}, ...},
      "gpus": {"gpu1": {"run": "<shell prefix running a command on that GPU server>",
+                       "remote": <true when that prefix is SSH: the command is quoted once more>,
                        "node": "<path of rxe_node.py there>",
                        "paths": ["rxe0@10.0.1.11:7471#0", "rxe1@10.0.2.12:7471#1"]}, ...}}
 
@@ -112,7 +113,10 @@ class Runner:
         cmd = [g.get("python", "python3"), "-u", g["node"], "--stage", f"{step}/{name}", "--ops", ops]
         for path in g["paths"]:
             cmd += ["--path", path]
-        r = self.sh(g["run"] + " " + " ".join(shlex.quote(x) for x in cmd))
+        line = " ".join(shlex.quote(x) for x in cmd)
+        if g.get("remote"): # Through SSH: the remote shell parses the command once more.
+            line = shlex.quote(line)
+        r = self.sh(g["run"] + " " + line)
         for line in r.stdout.splitlines():
             try:
                 record = json.loads(line)
