@@ -199,6 +199,26 @@ class TestFabricRoCEWide(unittest.TestCase):
                 self.assertEqual((yield getattr(dut.roce, counter)), 0, counter)
         run_simulation(dut, generator())
 
+    def test_write_waits_for_mover(self):
+        # READ responses fill the mover's jobs (the network takes their beats slowly), then
+        # WRITEs come: a WRITE waits for room for its job, and must hand it its first beat still.
+        dut = WideDUT()
+        frames = [local(w) for w in (0, 1024, 2*1024, 3*1024)]
+        a, b = pattern(4096, salt=13), pattern(4096, salt=14)
+        # More READ payload than the lines FIFO holds (16 KiB at 64-byte lines): the mover waits for
+        # the network, its jobs fill up.
+        messages = [Message("read", VA + 8192, length=8192) for _ in range(4)]
+        messages += [Message("write", VA, a), Message("write", VA + 4096, b), Message("read", VA, length=8192)]
+        def generator():
+            yield from configure(dut, frames)
+            requester = Requester(messages, timeout=40000, window=16, pmtu=4096)
+            yield from exchange(self, dut, requester, ready=0.1)
+            for m in messages:
+                self.assertEqual(m.result, ROCE_SYN_ACK)
+            self.assertEqual((yield from region_bytes(dut, frames, 0, 8192)), a + b)
+            self.assertEqual(bytes(messages[-1].got), a + b)
+        run_simulation(dut, generator())
+
     def test_remote_pages(self):
         # 256-byte pages, some here, some in node 1: the remote ones through the fabric.
         dut = WideDUT(pmtu=256, page_bits=8)
