@@ -57,11 +57,14 @@ instances, where there is no U55C and no RoCE card to cable point to point):
   backup, on one host: one address space, failover with a memory server killed, recovery from
   the journal and NVMe.
 
-- `rxe_cluster.sh` (CI: `.github/workflows/rxe.yml`): the emulator against the RoCE stack of
-  Linux. The card's two ports are cabled (veth) to two ports of the host with rxe devices, and
-  `rxe_node.py` drives them through ibverbs, as a GPU server drives its RoCE card: WRITE and READ
-  of one and several packets, a value shorter than a line, page misses, values written through
-  one port read through the other.
+- `rxe_cluster.sh` (CI: `.github/workflows/rxe.yml`): the same cluster with the RoCE stack of
+  Linux on the GPU servers, cabled as on cloud instances. Two emulated memory servers (network
+  namespaces), their card ports taking the address of their interfaces (`eni:` links: addresses,
+  IP checksum and ICRC rewritten), cabled to four rxe ports driven through ibverbs
+  (`rxe_node.py`), as GPU servers drive their RoCE cards. `cluster_run.py` runs the scenario,
+  the same on one host and on cloud instances: put, cross reads, flush, crash of a memory
+  server, failover, restart from NVMe, recovery; each operation's phase times and rxe's counters
+  in `steps.jsonl`.
 
 What it does not tell: speed (the Vivado runs tell the clock; the card, the rate), and a
 commercial card's own behavior beyond what rxe shows.

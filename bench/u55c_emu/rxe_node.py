@@ -11,11 +11,16 @@ A GPU server's port with the RoCE stack of Linux (ibverbs: rxe here, or a real R
 to a memory server: the connection exchange on TCP, then RDMA WRITE and READ from the kernel's
 queue pair, as the client library of a GPU server does.
 
-    rxe_node.py --dev rxe0 --server 192.168.201.1:7471 --ops put:a:256,put:b:4096,get:a:256
+    rxe_node.py --path rxe0@10.9.0.11:7471#0 --path rxe1@10.9.0.12:7471#1 \
+        --ops put:a:256=01,get:a:256=0,flush,crash@0,get:a:256=1
 
-``put:KEY:SIZE``: alloc, RDMA WRITE of a pattern from the key, commit. ``get:KEY:SIZE``: lookup,
-RDMA READ, compared with the pattern. Exit 0 when every operation is right; a line of JSON per
-operation.
+One or more ports (``--path``): the first to the primary memory server, the next to the backup.
+``put:KEY:SIZE``: on every memory server that answers, alloc, RDMA WRITE of a pattern from the
+key, commit. ``get:KEY:SIZE``: lookup and RDMA READ, from the primary, else the backup, compared
+with the pattern. Expectations after ``=``: the paths that must hold a put, the path that must
+serve a get (or ``miss``). ``flush``, ``card`` (counters), ``crash`` (the memory server exits at
+once): operations on the memory servers. A line of JSON per operation (phase times of each path),
+then rxe's counters; exit 0 when every operation is as expected.
 
 Needs pyverbs (rdma-core); the source address of the queue pair is the IPv4 of the device's
 network interface (its RoCE v2 GID).
@@ -82,7 +87,7 @@ def ipv4_gid(value):
     return "0000:0000:0000:0000:0000:ffff:%04x:%04x" % (value >> 16, value & 0xffff)
 
 class RxeNode:
-    def __init__(self, dev, server, tenant="default", size=1 << 16, timeout=18, retry_cnt=7):
+    def __init__(self, dev, server, tenant="default", size=1 << 16, timeout=18, retry_cnt=7, port=None):
         self.dev = dev
         self.ctx = Context(name=dev)
         self.pd  = PD(self.ctx)
@@ -98,8 +103,9 @@ class RxeNode:
         # The UDP source port rxe uses for the queue pair (as the kernel computes it); the target
         # answers to the RoCE port whatever this is.
         sport = 0xc000 | (self.qp.qp_num & 0x3fff)
+        extra = {} if port is None else dict(port=port)
         r = self.request(op="connect", qpn=self.qp.qp_num, psn=self.psn, mac=self.mac,
-            ip=ip_int(self.ip), sport=sport)
+            ip=ip_int(self.ip), sport=sport, **extra)
         self.target = r
         gr = GlobalRoute(dgid=GID(ipv4_gid(r["ip"])), sgid_index=self.gid_index,
             hop_limit=64)
@@ -141,48 +147,170 @@ class RxeNode:
         raise TimeoutError("No work completion.")
 
     def put(self, key, length):
+        """Phase times (s): alloc (TCP), write (RDMA WRITE to its completion), commit (TCP)."""
+        t = {}
         data = pattern(key, length)
+        t0 = time.monotonic()
         a = self.request(op="alloc", key=key, length=length)
+        t1 = time.monotonic()
         self.mr.write(data, length, 0)
         self._post(e.IBV_WR_RDMA_WRITE, a["rkey"], a["va"], length)
+        t2 = time.monotonic()
         self.request(op="commit", key=key, version=a["version"])
-        return a
+        t3 = time.monotonic()
+        return True, dict(alloc=t1 - t0, write=t2 - t1, commit=t3 - t2, va=a["va"])
 
     def get(self, key, length):
+        """(right, phase times): lookup (TCP), read (RDMA READ to its completion)."""
+        t0 = time.monotonic()
         l = self.request(op="lookup", key=key)
         assert l["length"] == length, l
+        t1 = time.monotonic()
         self.mr.write(bytes(length), length, 0)
         self._post(e.IBV_WR_RDMA_READ, l["rkey"], l["va"], length)
+        t2 = time.monotonic()
         data = self.mr.read(length, 0)
-        return data == pattern(key, length), l
+        return data == pattern(key, length), dict(lookup=t1 - t0, read=t2 - t1, va=l["va"])
+
+    def counters(self):
+        """rxe's own counters of the device (retries, timeouts, NAKs seen, ...)."""
+        base = f"/sys/class/infiniband/{self.dev}/ports/1/hw_counters"
+        out = {}
+        for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+            try:
+                out[name] = int(open(f"{base}/{name}").read())
+            except (OSError, ValueError):
+                pass
+        return out
+
+class PoolNode:
+    """A GPU server with one or more ports (``paths``: (device, server, card port)), the first
+    to its primary memory server, the next to its backup. A path whose memory server does not
+    answer at the start is down."""
+    FAILURES = (TimeoutError, ConnectionError, OSError, RuntimeError, KeyError)
+
+    def __init__(self, paths, tenant="default"):
+        self.paths = []
+        for dev, server, port in paths:
+            try:
+                node = RxeNode(dev, server, tenant, port=port)
+            except self.FAILURES as error:
+                node = None
+                print(json.dumps(dict(dev=dev, server=list(server), up=False,
+                    error=f"{type(error).__name__}: {error}")), flush=True)
+            else:
+                print(json.dumps(dict(dev=dev, server=list(server), up=True, netdev=node.netdev,
+                    ip=node.ip, qpn=node.qp.qp_num, target_qpn=node.target["qpn"],
+                    target_ip=ip_text(node.target["ip"]), pmtu=node.target["pmtu"])), flush=True)
+            self.paths.append(node)
+
+    def put(self, key, length):
+        held, phases = [], {}
+        for i, node in enumerate(self.paths):
+            if node is None:
+                continue
+            try:
+                _, phases[i] = node.put(key, length)
+                held.append(i)
+            except self.FAILURES as error:
+                phases[i] = dict(error=f"{type(error).__name__}: {error}")
+        return dict(held="".join(map(str, held)), phases=phases)
+
+    def get(self, key, length, only=None):
+        phases = {}
+        for i, node in enumerate(self.paths):
+            if node is None or (only is not None and i != only):
+                continue
+            try:
+                right, phases[i] = node.get(key, length)
+                return dict(path=str(i), right=right, phases=phases)
+            except KeyError:
+                phases[i] = dict(error="miss")
+            except self.FAILURES as error:
+                phases[i] = dict(error=f"{type(error).__name__}: {error}")
+        return dict(path="miss", right=False, phases=phases)
+
+    def close(self):
+        """Gives the target's queue pairs back (the card has a few)."""
+        for node in self.paths:
+            if node is None:
+                continue
+            try:
+                node.request(op="disconnect", qpn=node.target["qpn"])
+            except Exception:
+                pass # Its memory server is gone.
+
+    def control(self, i, op):
+        node = self.paths[i]
+        if op == "crash": # The memory server exits at once: no answer.
+            try:
+                node.ctl.request(tenant=node.tenant, op="crash")
+            except Exception:
+                pass
+            return {}
+        return node.request(op=op)
+
+def round_floats(x):
+    if isinstance(x, float):
+        return round(x, 3)
+    if isinstance(x, dict):
+        return {k: round_floats(v) for k, v in x.items()}
+    return x
+
+def run_op(pool, op):
+    """One operation; (result, right). Expectations after '=': the paths that must hold a put
+    (=01), the path that must serve a get (=0, =1, =miss)."""
+    op, _, expect = op.partition("=")
+    head, _, rest = op.partition(":")
+    kind, _, at = head.partition("@")
+    at = int(at) if at else None
+    if kind in ("flush", "card", "crash"):
+        targets = [at] if at is not None else [i for i, n in enumerate(pool.paths) if n is not None]
+        out = {str(i): pool.control(i, kind) for i in targets}
+        return dict(result=out), True
+    key, size = rest.split(":")
+    if kind == "put":
+        r = pool.put(key, int(size))
+        return r, (r["held"] == expect) if expect else bool(r["held"])
+    r = pool.get(key, int(size), only=at)
+    if expect == "miss":
+        return r, r["path"] == "miss"
+    return r, r["right"] and (not expect or r["path"] == expect)
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dev",    required=True, help="RDMA device (rxe0, or a RoCE card).")
-    p.add_argument("--server", required=True, help="HOST:PORT of the memory server's connection exchange.")
+    p.add_argument("--path",   action="append", required=True,
+        help="DEV@HOST:PORT[#CARDPORT]: a port of this GPU server, its memory server's exchange "
+             "and the card port it is cabled to. The first is the primary, the next the backup.")
     p.add_argument("--tenant", default="default")
-    p.add_argument("--ops",    required=True, help="put:KEY:SIZE,get:KEY:SIZE,...")
+    p.add_argument("--ops",    required=True,
+        help="put:KEY:SIZE[=PATHS], get[@PATH]:KEY:SIZE[=PATH|=miss], flush[@PATH], card[@PATH], crash@PATH")
+    p.add_argument("--stage",  default="", help="Name of this step, in every line of output.")
     a = p.parse_args()
-    host, port = a.server.rsplit(":", 1)
-    node = RxeNode(a.dev, (host, int(port)), a.tenant)
-    print(json.dumps(dict(dev=a.dev, netdev=node.netdev, ip=node.ip, qpn=node.qp.qp_num,
-        target_qpn=node.target["qpn"], pmtu=node.target["pmtu"])), flush=True)
+    paths = []
+    for spec in a.path:
+        dev, _, rest = spec.partition("@")
+        server, _, port = rest.partition("#")
+        host, sport = server.rsplit(":", 1)
+        paths.append((dev, (host, int(sport)), int(port) if port else None))
+    pool = PoolNode(paths, a.tenant)
+    before = [n.counters() if n else {} for n in pool.paths]
     ok = True
     for op in a.ops.split(","):
-        kind, key, size = op.split(":")
         t = time.monotonic()
         try:
-            if kind == "put":
-                node.put(key, int(size))
-                result = dict(op=op, ok=True)
-            else:
-                same, _ = node.get(key, int(size))
-                result = dict(op=op, ok=same)
+            result, right = run_op(pool, op)
         except Exception as error:
-            result = dict(op=op, ok=False, error=f"{type(error).__name__}: {error}")
-        result["seconds"] = round(time.monotonic() - t, 2)
-        ok &= result["ok"]
-        print(json.dumps(result), flush=True)
+            result, right = dict(error=f"{type(error).__name__}: {error}"), False
+        ok &= right
+        print(json.dumps(dict(stage=a.stage, op=op, ok=right, seconds=round(time.monotonic() - t, 3),
+            **round_floats(result))), flush=True)
+    pool.close()
+    for i, n in enumerate(pool.paths):
+        if n is not None:
+            after = n.counters()
+            print(json.dumps(dict(stage=a.stage, dev=n.dev, rxe_counters={k: after[k] - before[i].get(k, 0)
+                for k in after if after[k] != before[i].get(k, 0)})), flush=True)
     sys.exit(0 if ok else 1)
 
 if __name__ == "__main__":
