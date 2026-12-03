@@ -142,20 +142,41 @@ class RxeNode:
         raise TimeoutError("No work completion.")
 
     def put(self, key, length):
+        """Phase times (s): alloc (TCP), write (RDMA WRITE to its completion), commit (TCP)."""
+        t = {}
         data = pattern(key, length)
+        t0 = time.monotonic()
         a = self.request(op="alloc", key=key, length=length)
+        t1 = time.monotonic()
         self.mr.write(data, length, 0)
         self._post(e.IBV_WR_RDMA_WRITE, a["rkey"], a["va"], length)
+        t2 = time.monotonic()
         self.request(op="commit", key=key, version=a["version"])
-        return a
+        t3 = time.monotonic()
+        return True, dict(alloc=t1 - t0, write=t2 - t1, commit=t3 - t2, va=a["va"])
 
     def get(self, key, length):
+        """(right, phase times): lookup (TCP), read (RDMA READ to its completion)."""
+        t0 = time.monotonic()
         l = self.request(op="lookup", key=key)
         assert l["length"] == length, l
+        t1 = time.monotonic()
         self.mr.write(bytes(length), length, 0)
         self._post(e.IBV_WR_RDMA_READ, l["rkey"], l["va"], length)
+        t2 = time.monotonic()
         data = self.mr.read(length, 0)
-        return data == pattern(key, length), l
+        return data == pattern(key, length), dict(lookup=t1 - t0, read=t2 - t1, va=l["va"])
+
+    def counters(self):
+        """rxe's own counters of the device (retries, timeouts, NAKs seen, ...)."""
+        base = f"/sys/class/infiniband/{self.dev}/ports/1/hw_counters"
+        out = {}
+        for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+            try:
+                out[name] = int(open(f"{base}/{name}").read())
+            except (OSError, ValueError):
+                pass
+        return out
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -170,21 +191,22 @@ def main():
     print(json.dumps(dict(dev=a.dev, netdev=node.netdev, ip=node.ip, qpn=node.qp.qp_num,
         target_qpn=node.target["qpn"], pmtu=node.target["pmtu"])), flush=True)
     ok = True
+    before = node.counters()
     for op in a.ops.split(","):
         kind, key, size = op.split(":")
         t = time.monotonic()
         try:
-            if kind == "put":
-                node.put(key, int(size))
-                result = dict(op=op, ok=True)
-            else:
-                same, _ = node.get(key, int(size))
-                result = dict(op=op, ok=same)
+            right, phases = (node.put if kind == "put" else node.get)(key, int(size))
+            result = dict(op=op, ok=right, phases={k: (round(v, 3) if isinstance(v, float) else v)
+                for k, v in phases.items()})
         except Exception as error:
             result = dict(op=op, ok=False, error=f"{type(error).__name__}: {error}")
-        result["seconds"] = round(time.monotonic() - t, 2)
+        result["seconds"] = round(time.monotonic() - t, 3)
         ok &= result["ok"]
         print(json.dumps(result), flush=True)
+    after = node.counters()
+    print(json.dumps(dict(rxe_counters={k: after[k] - before.get(k, 0) for k in after
+        if after[k] != before.get(k, 0)})), flush=True)
     sys.exit(0 if ok else 1)
 
 if __name__ == "__main__":
