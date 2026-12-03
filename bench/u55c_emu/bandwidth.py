@@ -146,6 +146,8 @@ class QueuePair:
         self.reads = []                # READ: [message dict] in flight, in PSN order.
         self.read_errors = 0
         self.written = {}              # WRITE: offset -> payload of its last message.
+        self.history = {}              # WRITE: offset -> [(message id, payload)] in completion order.
+        self.sent_ids = {}             # WRITE: offset -> ids of every message sent there.
 
     # Messages.
 
@@ -163,6 +165,7 @@ class QueuePair:
         m = dict(id=self.mid, kind="write", start=now, bytes=b.msg, first=self.psn, last=(self.psn + n - 1) & 0xffffff,
                  offset=off, data=data)
         self.messages[self.mid] = m
+        self.sent_ids.setdefault(off, []).append(self.mid)
         for i in range(n):
             if n == 1:
                 op, reth = ROCE_WRITE_ONLY, (VA + off, RKEY, b.msg)
@@ -311,6 +314,7 @@ class QueuePair:
         m = self.messages[mid]
         if psn == m["last"]:
             self.written[m["offset"]] = m["data"]
+            self.history.setdefault(m["offset"], []).append((m["id"], m["data"]))
             self._done(m, now)
 
     def _done(self, m, now):
@@ -486,6 +490,7 @@ class Bench:
         self.rx_frames, self.tx_frames = [0, 0], [0, 0]
         self.rx_bytes, self.tx_payload = [0, 0], [0, 0]
         self.good = {}
+        self.mismatch = []
         counters = {}
         lines = {}
         def sampler():
@@ -494,9 +499,15 @@ class Bench:
             while self.eth_now < self.warm_ns:
                 yield
             lines["start"] = (yield self.card.roce.fast_lines)
+            cmd = self.card.hbm.ports[0].cmd
+            w = 0
             while self.eth_now < self.sim_ns:
+                # Lines written into the HBM by the target, cycle by cycle (the WRITE payload).
+                if (yield cmd.valid) and (yield cmd.ready) and (yield cmd.we):
+                    w += 1
                 yield
             lines["end"] = (yield self.card.roce.fast_lines)
+            lines["written"] = w
         def final():
             while not self.done:
                 yield
@@ -525,13 +536,48 @@ class Bench:
                         got = bytearray()
                         for line in range(off//per, (off + len(data))//per):
                             got += (yield self.card.hbm.mem[line]).to_bytes(per, "little")
-                        bad += bytes(got) != data
+                        if bytes(got) != data:
+                            bad += 1
+                            chunks = []
+                            for c in range(len(data)//self.pmtu):
+                                g = bytes(got[c*self.pmtu:(c + 1)*self.pmtu])
+                                who = "last" if g == data[c*self.pmtu:(c + 1)*self.pmtu] else None
+                                for mid, d in q.history.get(off, []):
+                                    if who is None and g == d[c*self.pmtu:(c + 1)*self.pmtu]:
+                                        who = f"msg{mid}"
+                                if who is None:
+                                    for mid in q.sent_ids.get(off, []):
+                                        d = pattern(f"{q.qpn}:{mid}", self.msg)
+                                        if g == d[c*self.pmtu:(c + 1)*self.pmtu]:
+                                            who = f"sent{mid}"
+                                if who is None and g == self.initial[off + c*self.pmtu:off + (c + 1)*self.pmtu]:
+                                    who = "initial"
+                                if who is None:
+                                    for qq in (x for pp in self.qps for x in pp):
+                                        for mid in range(qq.mid):
+                                            d = pattern(f"{qq.qpn}:{mid}", self.msg)
+                                            for cc in range(len(d)//self.pmtu):
+                                                if g == d[cc*self.pmtu:(cc + 1)*self.pmtu]:
+                                                    who = f"q{qq.qpn}m{mid}c{cc}"
+                                                    break
+                                            if who:
+                                                break
+                                        if who:
+                                            break
+                                if who is None:
+                                    half = self.pmtu//2
+                                    who = "?" + ("L" if g[:half] == data[c*self.pmtu:c*self.pmtu + half] else "") + \
+                                          ("H" if g[half:] == data[c*self.pmtu + half:(c + 1)*self.pmtu] else "")
+                                chunks.append(who)
+                            self.mismatch.append(dict(qp=q.qpn, offset=off, last=q.history[off][-1][0],
+                                in_flight=sorted(m["id"] for m in q.messages.values()), chunks=chunks))
             counters["write_data_errors"] = bad
         from test.fabric_sim import run_simulation
         t = time.time()
         run_simulation(self.card, {"sys": [self.host(), final(), sampler()], "eth0": [self.port(0)], "eth1": [self.port(1)]},
             clocks=SIM)
         counters["fast_lines_window"] = lines.get("end", 0) - lines.get("start", 0)
+        counters["written_lines_window"] = lines.get("written", 0)
         return self.report(counters, time.time() - t)
 
     def report(self, counters, wall):
@@ -541,7 +587,7 @@ class Bench:
         done = [c for c in self.completed if c[2] >= self.warm_ns and c[3] <= self.sim_ns]
         by = dict(self.good)
         # WRITE: the payload the card wrote into the HBM in the window (its lines, less those read).
-        written = counters["fast_lines_window"]*self.card.dw - sum(self.tx_payload)
+        written = counters["written_lines_window"]*self.card.dw
         for port in range(2):
             by.pop((port, "write"), None)
         n_write = sum(1 for p in self.qps for q in p if q.kind == "write")
@@ -574,6 +620,7 @@ class Bench:
             errors=dict(read_data=sum(q.read_errors for q in qps), write_data=counters.get("write_data_errors"),
                         bad_frames=len([e for e in self.errors if e.get("bad_frame")]),
                         remote_naks=len([e for e in self.errors if "nak" in e])),
+            write_mismatch=self.mismatch[:6],
             sim_wall_s=round(wall, 1),
         )
         return r

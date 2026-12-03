@@ -28,6 +28,14 @@ either). What changes is how the bytes move:
 - Transmit: ACK, NAK, CNP and READ responses are queued (``txq``) and sent as beats
   (``source``), the header and the payload lined up in the beats, the ICRC computed at one beat
   per cycle and put after the payload.
+- READ: a request is taken at once (its slot given back) as a context of its queue pair (two per
+  queue pair: the one being answered and the next). Between the packets it receives, the
+  processing queues one response packet of the next queue pair with a context (round robin): the
+  READs of several queue pairs, of both ports, go out interleaved packet by packet, and no READ
+  holds the receive side. The other packets of a queue pair wait until its READs are answered
+  (responses in the order of the requests; a WRITE after a READ does not change what it reads).
+  A READ that meets a page not resident reports the miss once and stays: its responses go on
+  once the page is in.
 
 200 Gb/s is 25 GB/s: 64 bytes per cycle at 390 MHz, or 128 bytes per cycle (``dw=128``) at
 195 MHz. The simulation measures bytes per cycle; the clock reached is the one of the
@@ -139,6 +147,11 @@ class FabricRoCEWide(LiteXModule):
         qp_wva   = table(qps, 64, "qp_wva")
         qp_wleft = table(qps, 32, "qp_wleft")
         qp_wmr   = table(qps, mr_bits, "qp_wmr")
+        # READ contexts: 0 being answered, 1 the next one (per queue pair).
+        rc = [dict(v=table(qps, 1, f"rc{k}_v"), va=table(qps, 64, f"rc{k}_va"), mr=table(qps, mr_bits, f"rc{k}_mr"),
+                   left=table(qps, 32, f"rc{k}_left"), psn=table(qps, 24, f"rc{k}_psn"),
+                   msn=table(qps, 24, f"rc{k}_msn"), first=table(qps, 1, f"rc{k}_first")) for k in range(2)]
+        rc_missed = table(qps, 1, "rc_missed")   # The miss of the READ answered is reported.
         mr_valid  = table(mrs, 1,  "mr_valid")
         mr_rkey   = table(mrs, 32, "mr_rkey")
         mr_va     = table(mrs, 64, "mr_va")
@@ -158,6 +171,9 @@ class FabricRoCEWide(LiteXModule):
                 qp_msn[qp_cfg.index].eq(0),
                 qp_nak[qp_cfg.index].eq(0),
                 qp_wact[qp_cfg.index].eq(0),
+                rc[0]["v"][qp_cfg.index].eq(0),
+                rc[1]["v"][qp_cfg.index].eq(0),
+                rc_missed[qp_cfg.index].eq(0),
             ),
             If(mr_cfg.we,
                 mr_valid[mr_cfg.index].eq(mr_cfg.valid),
@@ -238,27 +254,38 @@ class FabricRoCEWide(LiteXModule):
                 stages[i + 1].ioff.eq(stages[i].ioff)]
         rxd = stages[-1]
 
-        used      = Signal(max=slots + 1)       # Slots holding a frame not done with.
+        # Slots: each busy from the frame it takes until it is given back, by the processing (a
+        # packet done with at once) or by the mover (a WRITE once its lines are written). They
+        # are not given back in the order they were taken: a frame goes into a slot found free,
+        # never into "the next one" (it could still be read by the mover).
+        busy      = Signal(slots)
         accept    = Signal()
-        release_d = Signal()                    # A slot given back by the processing.
+        release_d = Signal()                    # A slot given back by the processing (e.slot).
         release_m = Signal()                    # A slot given back by the mover.
-        # Slots given back count a cycle later (taking a slot waits that cycle more at most).
-        released = Signal(2)
-        self.sync += [
-            released.eq(release_d + release_m),
-            used.eq(used + accept - released),
+        release_m_slot = Signal(slot_bits)
+        # Slots given back are free a cycle later (taking a slot waits that cycle more at most).
+        rel_d = Signal(); rel_d_s = Signal(slot_bits)
+        rel_m = Signal(); rel_m_s = Signal(slot_bits)
+        any_free = Signal()
+        wnext    = Signal(slot_bits)
+        self.comb += [
+            any_free.eq(busy != (1 << slots) - 1),
+            # The lowest free slot (the later statements win).
+            *[If(~busy[k], wnext.eq(k)) for k in reversed(range(slots))],
         ]
         t      = Signal(16 - dbits)             # Beat in the frame.
         first  = Signal()
         hdr    = Signal(8*2*dw)                 # The first two beats (headers).
-        wslot  = Signal(slot_bits)
+        wslot  = Signal(slot_bits)              # Slot of the frame (from its first beat).
+        ws_now = Signal(slot_bits)
         taking = Signal()
         take   = Signal()
         flen   = Signal(16)                     # Length the IP header gives.
         flen_now = Signal(16)
         self.comb += [
             first.eq(t == 0),
-            take.eq(Mux(first, fifo.sink.ready & (used < slots), taking)),
+            take.eq(Mux(first, fifo.sink.ready & any_free, taking)),
+            ws_now.eq(Mux(first, wnext, wslot)),
             flen_now.eq(Mux(first, 14 + Cat(beat_byte(rxd.data, 17), beat_byte(rxd.data, 16)), flen)),
         ]
 
@@ -307,10 +334,10 @@ class FabricRoCEWide(LiteXModule):
         self.comb += icrc_ok.eq(icrc_rx == rx_icrc.icrc)
 
         self.comb += [
-                        rbuf_wr.adr.eq(Cat(t[:sbbits], wslot)),
+            rbuf_wr.adr.eq(Cat(t[:sbbits], ws_now)),
             rbuf_wr.dat_w.eq(rxd.data),
             rbuf_wr.we.eq(rxd.valid & take & fits),
-            fifo.sink.slot.eq(wslot),
+            fifo.sink.slot.eq(ws_now),
             fifo.sink.length.eq(flen_now),
             fifo.sink.opcode.eq(be(42, 1)),
             fifo.sink.pad.eq(hdr_now[8*43 + 4:8*43 + 6]),
@@ -325,7 +352,8 @@ class FabricRoCEWide(LiteXModule):
             accept.eq(fifo.sink.valid),
         ]
         self.sync += If(rxd.valid,
-            If(t == 0, hdr[:8*dw].eq(rxd.data), flen.eq(flen_now), taking.eq(fifo.sink.ready & (used < slots))),
+            If(t == 0, hdr[:8*dw].eq(rxd.data), flen.eq(flen_now), taking.eq(fifo.sink.ready & any_free),
+                wslot.eq(wnext)),
             If(t == 1, hdr[8*dw:].eq(rxd.data)),
             t.eq(t + 1),
             If(rxd.last,
@@ -337,8 +365,7 @@ class FabricRoCEWide(LiteXModule):
                 ).Elif(~take,
                     busy_drops.eq(busy_drops + 1)
                 ).Else(
-                    rx_packets.eq(rx_packets + 1),
-                    wslot.eq(wslot + 1)
+                    rx_packets.eq(rx_packets + 1)
                 )
             )
         )
@@ -677,7 +704,7 @@ class FabricRoCEWide(LiteXModule):
             txq.sink.paylen.eq(s_len), txq.sink.cnp.eq(s_cnp), txq.sink.data.eq(s_data),
             txq.sink.wait.eq(0), txq.sink.job.eq(0),
         ]
-        after = Signal(2)  # After SEND: 0 IDLE, 1 POP.
+        after = Signal(2)  # After SEND: 0 IDLE, 1 POP, 2 READ-DONE, 3 READ-ABORT.
         def send(opcode, psn, aeth, syn, msn, length=0, cnp=0, then=1):
             return [NextValue(s_op, opcode), NextValue(s_psn, psn), NextValue(s_aeth, aeth),
                 NextValue(s_syn, syn), NextValue(s_msn, msn), NextValue(s_len, length),
@@ -736,21 +763,63 @@ class FabricRoCEWide(LiteXModule):
         fast_push   = Signal()   # The packet goes to the mover (the mover gives its slot back).
         m_idle      = Signal()   # Mover idle, no job waiting: the word path may use the memory port.
         self.comb += release_d.eq(e.valid & e.ready & ~fast_push)
+        self.sync += [
+            rel_d.eq(release_d), rel_d_s.eq(e.slot),
+            rel_m.eq(release_m), rel_m_s.eq(release_m_slot),
+            busy.eq((busy | Mux(accept, Constant(1, slots) << ws_now, 0)) &
+                ~Mux(rel_d, Constant(1, slots) << rel_d_s, 0) & ~Mux(rel_m, Constant(1, slots) << rel_m_s, 0)),
+        ]
+
+        # READ contexts: the next queue pair to answer (round robin from the last one).
+        rc_any  = Signal()
+        rr      = Signal(qp_bits)
+        sel     = Signal(qp_bits)   # The next queue pair to answer, from the contexts now...
+        sel_r   = Signal(qp_bits)   # ... and a cycle later (RSTEP uses it: off the path of the contexts).
+        rmsn    = Signal(24)
+        turn    = Signal()   # A packet was taken: a response packet next, if any.
+        step_ok = Signal()   # Room for a response packet (transmit queue, mover).
+        self.comb += [
+            rc_any.eq(reduce(or_, [rc[0]["v"][i] for i in range(qps)])),
+            step_ok.eq(jobs.sink.ready & txq.sink.ready),
+            sel.eq(rr),
+            # The first queue pair with a context after rr (the later statements win: the nearest last).
+            Case(rr, {r: [If(rc[0]["v"][(r + 1 + k) % qps], sel.eq((r + 1 + k) % qps)) for k in reversed(range(qps))]
+                      for r in range(qps)}),
+        ]
+        self.sync += sel_r.eq(sel)
 
         self.fsm = fsm = FSM(reset_state="IDLE")
+        # Idle (the memory tier evicts a page then): no packet being done with or queued but one
+        # waiting for its queue pair's READs, the mover done, nothing being sent. A READ context
+        # is no memory access in flight: it looks its page up again at each of its steps.
+        defer = Signal()
         self.comb += [
-            self.idle.eq(fsm.ongoing("IDLE") & ~e.valid & ~obuf.source.valid &
+            self.idle.eq(fsm.ongoing("IDLE") & (~e.valid | defer) & m_idle & ~obuf.source.valid &
                 ~reduce(or_, [st.valid for st in stages[1:]])),
             rd_slot.eq(rslot),
         ]
         fsm.act("IDLE",
-            If(e.valid, NextState("CHECK"))
+            If(rc_any & step_ok & (turn | ~e.valid),
+                NextValue(turn, 0),
+                NextState("RSTEP")
+            ).Elif(e.valid,
+                NextValue(turn, 1),
+                NextState("CHECK")
+            )
         )
         fsm.act("CHECK",
             NextState("DECIDE")
         )
+        self.comb += defer.eq(qok & rc[0]["v"][q] & ~(rd & inorder & ~rc[1]["v"][q]))
+        def rc_push(k, qi, psn, msn):
+            c = rc[k]
+            return [NextValue(c["v"][qi], 1), NextValue(c["va"][qi], e.va), NextValue(c["mr"][qi], hit),
+                NextValue(c["left"][qi], e.dlen), NextValue(c["psn"][qi], psn), NextValue(c["msn"][qi], msn),
+                NextValue(c["first"][qi], 1)]
         fsm.act("DECIDE",
-            If(e.valid,
+            If(e.valid & defer,
+                NextState("IDLE")
+            ).Elif(e.valid,
                 NextValue(cq, q),
                 NextValue(rslot, e.slot),
                 If(~qok,
@@ -772,7 +841,10 @@ class FabricRoCEWide(LiteXModule):
                 ).Elif(dup,
                     NextValue(duplicates, duplicates + 1),
                     If(rd & aligned & mr_ok_rd & (pay == 0),
-                        NextState("READ-START")
+                        # Run again (the requester missed responses): from its PSN.
+                        NextValue(reads, reads + 1),
+                        *rc_push(0, q, e.psn, qp_msn[q]),
+                        NextState("POP")
                     ).Elif(is_write & (w_last | w_only | e.ackreq),
                         NextValue(acks, acks + 1),
                         *send(ROCE_ACK, epsn - 1, 1, ROCE_SYN_ACK, qp_msn[q])
@@ -789,7 +861,10 @@ class FabricRoCEWide(LiteXModule):
                         ).Else(
                             NextValue(qp_msn[q], qp_msn[q] + 1),
                             NextValue(qp_epsn[q], psnn),
-                            NextState("READ-START")
+                            NextValue(reads, reads + 1),
+                            If(~rc[0]["v"][q], *rc_push(0, q, e.psn, qp_msn[q] + 1)
+                            ).Else(*rc_push(1, q, e.psn, qp_msn[q] + 1)),
+                            NextState("POP")
                         )
                     ).Elif(w_first | w_only,
                         If(bad_first,
@@ -966,13 +1041,17 @@ class FabricRoCEWide(LiteXModule):
                    Mux(rfirst, ROCE_READ_RESP_FIRST,
                    Mux(lastr, ROCE_READ_RESP_LAST, ROCE_READ_RESP_MID)))),
         ]
-        fsm.act("READ-START",
-            e.ready.eq(1),
-            NextValue(packets, packets + 1),
-            NextValue(cnp_done, 0),
-            NextValue(cva, e.va), NextValue(cmr, hit), NextValue(rleft, e.dlen),
-            NextValue(rpsn, e.psn), NextValue(rfirst, 1), NextValue(reads, reads + 1),
-            NextState("READ-NEXT")
+        fsm.act("RSTEP",
+            # sel_r: chosen in IDLE (the contexts as they were then; one gone since: back to IDLE).
+            If(rc[0]["v"][sel_r],
+                NextValue(cq, sel_r), NextValue(rr, sel_r),
+                NextValue(cva, rc[0]["va"][sel_r]), NextValue(cmr, rc[0]["mr"][sel_r]),
+                NextValue(rleft, rc[0]["left"][sel_r]), NextValue(rpsn, rc[0]["psn"][sel_r]),
+                NextValue(rmsn, rc[0]["msn"][sel_r]), NextValue(rfirst, rc[0]["first"][sel_r]),
+                NextState("READ-NEXT")
+            ).Else(
+                NextState("IDLE")
+            )
         )
         fsm.act("READ-NEXT",
             pva.eq(cva), pmr.eq(cmr), plen.eq(pk),
@@ -984,8 +1063,8 @@ class FabricRoCEWide(LiteXModule):
             If(clen == 0,
                 # Length 0: one response, no payload.
                 NextValue(s_op, ROCE_READ_RESP_ONLY), NextValue(s_psn, rpsn), NextValue(s_aeth, 1),
-                NextValue(s_syn, ROCE_SYN_ACK), NextValue(s_msn, qp_msn[cq]), NextValue(s_len, 0),
-                NextValue(s_cnp, 0), NextValue(s_data, 0), NextValue(after, 0), NextState("SEND")
+                NextValue(s_syn, ROCE_SYN_ACK), NextValue(s_msn, rmsn), NextValue(s_len, 0),
+                NextValue(s_cnp, 0), NextValue(s_data, 0), NextValue(after, 2), NextState("SEND")
             ).Elif(~resa,
                 NextValue(wi, ea_r), NextState("READ-MISS")
             ).Elif(two & ~resb,
@@ -998,7 +1077,7 @@ class FabricRoCEWide(LiteXModule):
                 jobs.sink.lines.eq(nlines),
                 jobs.sink.tob.eq((page_bytes - offa_r[:page_bits]) >> dbits),
                 txq.sink.op.eq(rop), txq.sink.psn.eq(rpsn), txq.sink.aeth.eq(rfirst | lastr),
-                txq.sink.syn.eq(ROCE_SYN_ACK), txq.sink.msn.eq(qp_msn[cq]), txq.sink.paylen.eq(clen),
+                txq.sink.syn.eq(ROCE_SYN_ACK), txq.sink.msn.eq(rmsn), txq.sink.paylen.eq(clen),
                 txq.sink.cnp.eq(0), txq.sink.data.eq(1),
                 If(jobs.sink.ready & txq.sink.ready,
                     jobs.sink.valid.eq(1),
@@ -1012,17 +1091,36 @@ class FabricRoCEWide(LiteXModule):
                 NextState("READ-WORD")
             )
         )
+        def rc_drop():
+            # The READs of the queue pair are given up (the requester asks again).
+            return [NextValue(rc[0]["v"][cq], 0), NextValue(rc[1]["v"][cq], 0), NextValue(rc_missed[cq], 0)]
         fsm.act("READ-DONE",
-            NextValue(rleft, rleft - clen),
-            NextValue(rpsn, rpsn + 1),
-            NextValue(cva, cva + clen),
-            NextValue(rfirst, 0),
-            If(lastr, NextState("IDLE")).Else(NextState("READ-NEXT"))
+            NextValue(rc_missed[cq], 0),
+            If(lastr,
+                # The next READ of the queue pair (if any) becomes the one answered.
+                *[NextValue(rc[0][f][cq], rc[1][f][cq]) for f in ("v", "va", "mr", "left", "psn", "msn", "first")],
+                NextValue(rc[1]["v"][cq], 0)
+            ).Else(
+                NextValue(rc[0]["va"][cq], cva + clen),
+                NextValue(rc[0]["left"][cq], rleft - clen),
+                NextValue(rc[0]["psn"][cq], rpsn + 1),
+                NextValue(rc[0]["first"][cq], 0)
+            ),
+            NextState("IDLE")
         )
+        # A page not here: its miss reported (once), the READ kept: its next response packets
+        # go out once the memory tier has brought the page in (the queue pairs after it go on).
         fsm.act("READ-MISS",
-            miss_fifo.sink.valid.eq(1),
-            miss_fifo.sink.entry.eq(wi),
-            NextValue(misses, misses + 1),
+            If(~rc_missed[cq],
+                miss_fifo.sink.valid.eq(1),
+                miss_fifo.sink.entry.eq(wi),
+                NextValue(misses, misses + 1),
+                NextValue(rc_missed[cq], 1)
+            ),
+            NextState("IDLE")
+        )
+        fsm.act("READ-ABORT",
+            *rc_drop(),
             NextState("IDLE")
         )
         # Word path of a read: words into the response buffer, then the buffer to the lines.
@@ -1031,7 +1129,7 @@ class FabricRoCEWide(LiteXModule):
             If(wi == clen[2:],
                 NextValue(sidx, 0),
                 NextValue(s_op, rop), NextValue(s_psn, rpsn), NextValue(s_aeth, rfirst | lastr),
-                NextValue(s_syn, ROCE_SYN_ACK), NextValue(s_msn, qp_msn[cq]), NextValue(s_len, clen),
+                NextValue(s_syn, ROCE_SYN_ACK), NextValue(s_msn, rmsn), NextValue(s_len, clen),
                 NextValue(s_cnp, 0), NextValue(s_data, 1),
                 NextState("READ-WORD-QUEUE")
             ).Else(NextState("READ-WORD-1"))
@@ -1052,9 +1150,9 @@ class FabricRoCEWide(LiteXModule):
                     If(pool.source.status != FABRIC_OK,
                         NextValue(naks, naks + 1),
                         NextValue(s_op, ROCE_ACK), NextValue(s_psn, rpsn), NextValue(s_aeth, 1),
-                        NextValue(s_syn, ROCE_NAK_OPERATION), NextValue(s_msn, qp_msn[cq]),
+                        NextValue(s_syn, ROCE_NAK_OPERATION), NextValue(s_msn, rmsn),
                         NextValue(s_len, 0), NextValue(s_cnp, 0), NextValue(s_data, 0),
-                        NextValue(after, 0), NextState("SEND")
+                        NextValue(after, 3), NextState("SEND")
                     ).Else(
                         NextValue(rword, pool.source.dat_r),
                         NextState("READ-WORD-PUT")
@@ -1108,7 +1206,8 @@ class FabricRoCEWide(LiteXModule):
         fsm.act("SEND",
             txq.sink.valid.eq(1),
             If(txq.sink.ready,
-                If(after == 0, NextState("IDLE")).Else(NextState("POP"))
+                Case(after, {0: NextState("IDLE"), 1: NextState("POP"), 2: NextState("READ-DONE"),
+                             3: NextState("READ-ABORT")})
             )
         )
         fsm.act("POP",
@@ -1126,6 +1225,7 @@ class FabricRoCEWide(LiteXModule):
         m_left  = Signal(16 - dbits + 1); m_tob = Signal(16 - dbits + 1); m_rem = Signal(dbits)
         mv_adr  = Signal(sbbits + 1)
         mv_slot = Signal(slot_bits)
+        self.comb += release_m_slot.eq(m_slot)
         self.comb += rbuf_mv.adr.eq(Cat(mv_adr[:sbbits], mv_slot))
         def load():
             # Take the next job; a write reads its next beat now (no cycle lost between jobs).
