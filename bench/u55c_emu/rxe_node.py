@@ -230,6 +230,16 @@ class PoolNode:
                 phases[i] = dict(error=f"{type(error).__name__}: {error}")
         return dict(path="miss", right=False, phases=phases)
 
+    def close(self):
+        """Gives the target's queue pairs back (the card has a few)."""
+        for node in self.paths:
+            if node is None:
+                continue
+            try:
+                node.request(op="disconnect", qpn=node.target["qpn"])
+            except Exception:
+                pass # Its memory server is gone.
+
     def control(self, i, op):
         node = self.paths[i]
         if op == "crash": # The memory server exits at once: no answer.
@@ -295,6 +305,7 @@ def main():
         ok &= right
         print(json.dumps(dict(stage=a.stage, op=op, ok=right, seconds=round(time.monotonic() - t, 3),
             **round_floats(result))), flush=True)
+    pool.close()
     for i, n in enumerate(pool.paths):
         if n is not None:
             after = n.counters()
