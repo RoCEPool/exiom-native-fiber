@@ -851,7 +851,9 @@ class FabricRoCEWide(LiteXModule):
         )
         fsm.act("WRITE-START",
             pva.eq(cva), pmr.eq(cmr), plen.eq(clen),
-            rd_adr.eq(rnext),
+            # The first payload beat stays at the buffer's output while the job waits for room
+            # (the mover reads the next ones itself, from rb).
+            rd_adr.eq(Mux(sh_rx, ROCE_HEADER_RETH >> dbits, ROCE_HEADER >> dbits)),
             # Page table answers (read in WRITE-ADDR) and the first buffer beat (rbuf_rd) are here.
             jobs.sink.write.eq(1),
             jobs.sink.slot.eq(rslot),
