@@ -541,6 +541,17 @@ and between the ports and the MACs closed it. Not in it yet: the PCIe and the DR
 The board is the Alveo U55C (`PLATFORM.md`): runs from here on place the two MACs on the CMAC
 sites and GTs of its QSFP28 cages (CMACE4_X0Y3 and X0Y4), not the first ones the IP offers.
 
+With the READs answered packet by packet (READ contexts, #41) and the MACs on the U55C's QSFP28
+sites (run gh-47138743231, 2026-12-03, xcvu47p-fsvh2892-2-e):
+
+| Configuration | WNS sys (195.3125 MHz) | sys Fmax | MAC clocks (WNS) | LUT | FF | BRAM |
+|---|---|---|---|---|---|---|
+| Target alone, 128-byte beats | +0.432 ns | 213.3 MHz | | 41,424 | 27,623 | 62 |
+| Whole chip, 2 x CMAC (U55C sites) | +0.165 ns | 209.7 MHz | tx +0.265 / +0.165, rx +1.421 / +1.442 | 50,469 | 47,375 | 120 |
+
+The target's worst path: the processing state to a page table address (13 levels, 73% routes).
+The whole chip's: a CMAC reset synchronizer to the reset of a port's counter (1 level, routing).
+
 The 128-byte target closes at the clock of 200 Gb/s with 13% to spare; its worst path is routing
 (5 levels, 89% of the delay in the routes). At 64 bytes the worst path is the address of the page
 table read of a write: the state of the decision to the block RAM address through the offset in
