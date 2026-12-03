@@ -77,24 +77,30 @@ the requesters model the GPU servers' RoCE cards (4 queue pairs per port, 64 KiB
 MTU 4096). Goodput is payload per second of card time over 120 us after 30 us of warm-up (WRITE:
 the lines the card wrote into the HBM; READ: the responses received). Results of 2026-12-03:
 
-| Case | Goodput | Notes |
-|---|---|---|
-| WRITE, all pages resident | 196.0 Gb/s (98.0 per port) | 98% of the wire; no drops, receive buffers never above one frame |
-| WRITE, 1% of pages out (2 us to bring one in) | 195.2 Gb/s | 6 misses, recovered by sequence NAKs |
-| WRITE, 10% out | 187.8 Gb/s | 34 misses; message latency p99 26 us (21 us without) |
-| READ, 2 in flight per queue pair, 4 slots | 104.0 Gb/s (85 + 19) | 35 requests dropped (slots full), requesters wait for their timeout |
-| READ, 1 in flight per queue pair | 116.9 Gb/s | |
-| READ, 16 slots | 124.3 Gb/s (62 + 62) | no drops; still far from 200 |
-| Half WRITE, half READ | 130.7 Gb/s (WRITE 15) | 634 WRITE packets dropped |
+| Case | Before (2026-12-03) | Now | Notes now |
+|---|---|---|---|
+| WRITE, all pages resident | 196.0 Gb/s | 196.0 Gb/s (98.0 per port) | 98% of the wire; no drops |
+| WRITE, 1% of pages out (2 us to bring one in) | 195.2 | 195.2 | misses recovered by sequence NAKs |
+| WRITE, 10% out | 187.8 | 187.8 | message latency p99 26 us (21 us without) |
+| READ, 2 in flight per queue pair | 104.0 (85 + 19) | 195.5 (97.8 + 97.8) | |
+| READ, 1% out | | 195.2 | |
+| READ, 10% out | | 191.7 | |
+| Half WRITE, half READ | 130.7 (WRITE 15) | about 200 (READ 129, WRITE 78) | the memory port's one line per cycle, read and write together |
 
-No data errors in any case (READ payloads compared with the HBM; WRITE data in the HBM at the end).
+The figures are goodput: payload per second of card time over the window. In the mixed case the
+READ figure counts some data already buffered when the window opens (up to 3%).
 
-WRITE reaches line rate. READ does not: the target answers one READ at a time, all the responses
-of a message to the same port, so its responses go at about the rate of one port; and while it
-queues them it takes no other packet, so its receive slots fill and the packets behind are dropped
-(the WRITEs of the mixed case). The fix is in the target: READ responses of several messages
-interleaved packet by packet (across the ports), with READ requests waiting in a queue of their
-own rather than in the receive slots.
+No data errors in any case now. Before, the mixed case corrupted the first line of some WRITE
+packets: a WRITE waiting for room in the mover's queue handed it the wrong first beat (fixed in
+#40, with a test).
+
+What changed for READ (exiom/roce_wide.py): a READ request is taken at once as a context of its
+queue pair (two per queue pair), its slot given back; between the packets it receives, the
+processing queues one response packet of the next queue pair with a context, so the READs of
+several queue pairs and of both ports go out interleaved packet by packet, and no READ holds the
+receive side. A READ meeting a page not resident keeps its context and goes on once the page is
+in (before: given up until the requester's timeout). The other packets of a queue pair with a
+READ being answered wait (responses in request order, a later WRITE not seen by an earlier READ).
 
 ## Not settled yet
 
