@@ -90,7 +90,7 @@ ms_entry() { # memory server, card MAC
 --region-bytes $((1 << 20)) --hbm-bytes $((256 << 10)) > $OUT/$ms.out 2>> $OUT/$ms.err < /dev/null & echo \$! > $OUT/$ms.pid"
     printf '"%s": {"start": %s, "ready": %s, "alive": %s}' $ms "$(json "$REMOTE $(q "$start")")" \
         "$(json "$REMOTE $(q "grep ready $OUT/$ms.out 2>/dev/null")")" \
-        "$(json "$REMOTE $(q "pgrep -f 'emulator.py.*--state $OUT/$ms' > /dev/null")")"
+        "$(json "$REMOTE $(q "pgrep -f '[e]mulator.py.*--state $OUT/$ms' > /dev/null")")"
 }
 cat > "$OUT/config.json" <<EOF
 {"memory_servers": {$(ms_entry ms1 02:00:00:e7:10:01), $(ms_entry ms2 02:00:00:e7:10:02)},
