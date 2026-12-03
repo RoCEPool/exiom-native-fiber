@@ -5,19 +5,21 @@
 # Copyright (c) 2026 RoCEPool
 # SPDX-License-Identifier: Apache-2.0
 #
-# The U55C emulator against the RoCE stack of Linux (rxe), on one host (root), cabled as on cloud
-# instances: a memory server (in a network namespace) whose two card ports take the address of
-# their interfaces (eni: links), cabled to two ports of the host, each with its rxe device: the two
-# GPU servers' ports. They use ibverbs (rxe_node.py), as with a commercial RoCE card. (rxe stays in
-# the root namespace, where its UDP socket is.)
+# The smallest U55C cluster on one host (root), cabled as on cloud instances, with the RoCE stack
+# of Linux on the GPU servers: the scenario of cluster_run.py (put, cross reads, flush, crash of
+# memory server 1, failover, restart from NVMe, recovery).
 #
-#   namespace ms: emulator.py; card port 0 on ms0 10.0.1.11, port 1 on ms1 10.0.2.12 (the
-#                 kernel answers ARP, drops UDP 4791); TCP on 192.168.200.2:7471
-#   root: g0 10.0.1.2 (rxe0) -- ms0, g1 10.0.2.3 (rxe1) -- ms1
+# Memory servers: network namespaces ms1 and ms2, each an emulator whose two card ports take the
+# address of their interfaces (eni: links; the kernel answers ARP and drops UDP 4791). GPU servers:
+# their ports are interfaces of the root namespace with an rxe device each (rxe stays in the root
+# namespace, where its UDP socket is). A subnet per cable:
 #
-# Checked: WRITE and READ through each port (one and several packets, a page miss first, a value
-# shorter than a line), and values written through one port read through the other. Exit 0 when
-# all are right.
+#   cable 1  gpu1 port 0  g1a 10.0.1.2 (rxe_g1a)  --  ms1 card port 0  p0 10.0.1.11   primary of gpu1
+#   cable 2  gpu1 port 1  g1b 10.0.2.2 (rxe_g1b)  --  ms2 card port 1  p1 10.0.2.12   backup of gpu1
+#   cable 3  gpu2 port 0  g2a 10.0.3.2 (rxe_g2a)  --  ms2 card port 0  p0 10.0.3.11   primary of gpu2
+#   cable 4  gpu2 port 1  g2b 10.0.4.2 (rxe_g2b)  --  ms1 card port 1  p1 10.0.4.12   backup of gpu2
+#
+#   management: ms1 192.168.201.2, ms2 192.168.202.2 (TCP 7471), from the root namespace.
 #
 # Usage: sudo PYTHON=/path/to/python3 bench/u55c_emu/rxe_cluster.sh [OUTDIR]
 
@@ -25,86 +27,77 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 PY=${PYTHON:-python3}
 OUT=${1:-/tmp/rxe_cluster}
-CARD_MAC=02:00:00:e7:10:01
-CARD_IP=10.255.0.1   # Inside the card only: the ports go out with their interfaces' addresses.
 mkdir -p "$OUT"
-log() { echo "[$(date +%T)] $*" | tee -a "$OUT/steps.log"; }
+log() { echo "[$(date +%T)] $*" | tee -a "$OUT/setup.log"; }
 
+GPU_IFS="g1a g1b g2a g2b"
 cleanup() {
-    [ -n "${EMU:-}" ] && kill "$EMU" 2>/dev/null
-    rdma link del rxe0 2>/dev/null; rdma link del rxe1 2>/dev/null
-    ip netns del ms 2>/dev/null
-    ip link del g0 2>/dev/null; ip link del g1 2>/dev/null; ip link del mm 2>/dev/null
+    for ms in ms1 ms2; do
+        [ -f "$OUT/$ms.pid" ] && kill "$(cat "$OUT/$ms.pid")" 2>/dev/null
+        ip netns del $ms 2>/dev/null
+    done
+    for g in $GPU_IFS; do rdma link del rxe_$g 2>/dev/null; ip link del $g 2>/dev/null; done
+    ip link del m1 2>/dev/null; ip link del m2 2>/dev/null
 }
 trap cleanup EXIT
 cleanup
 
 modprobe rdma_rxe || { log "rdma_rxe: kernel module not available"; exit 2; }
-uname -r | tee -a "$OUT/steps.log"
+log "kernel $(uname -r)"
 
-offloads_off() { # Checksums computed in software: the frames cross the veth as sent.
+offloads_off() { # Checksums computed in software: frames cross the veth as sent.
     ethtool -K "$1" tx off rx off tso off gso off gro off >/dev/null 2>&1
 }
-ip netns add ms
-ip netns exec ms ip link set lo up
-ip link add mm type veth peer name mmn netns ms
-ip addr add 192.168.200.1/24 dev mm; ip link set mm up
-ip netns exec ms ip addr add 192.168.200.2/24 dev mmn
-ip netns exec ms ip link set mmn up
-ip netns exec ms iptables -A INPUT -p udp --dport 4791 -j DROP
-for p in 0 1; do
-    n=$((p + 1))
-    ip link add g$p type veth peer name ms$p netns ms
-    ip netns exec ms sysctl -qw net.ipv6.conf.ms$p.disable_ipv6=1
-    ip netns exec ms ethtool -K ms$p tx off rx off tso off gso off gro off >/dev/null 2>&1
-    ip netns exec ms ip link set ms$p mtu 1500 up
-    ip netns exec ms ip addr add 10.0.$n.1$n/24 dev ms$p
-    sysctl -qw net.ipv6.conf.g$p.disable_ipv6=1
-    offloads_off g$p
-    ip link set g$p mtu 1500 up
-    ip addr add 10.0.$n.$((p + 2))/24 dev g$p
-    rdma link add rxe$p type rxe netdev g$p
+for n in 1 2; do
+    ms=ms$n
+    ip netns add $ms
+    ip netns exec $ms ip link set lo up
+    ip netns exec $ms iptables -A INPUT -p udp --dport 4791 -j DROP
+    ip link add m$n type veth peer name mgmt netns $ms
+    ip addr add 192.168.20$n.1/24 dev m$n; ip link set m$n up
+    ip netns exec $ms ip addr add 192.168.20$n.2/24 dev mgmt
+    ip netns exec $ms ip link set mgmt up
 done
-rdma link show | tee -a "$OUT/steps.log"
-ip rule show >> "$OUT/steps.log"
-
-log "Starting the emulator"
-ip netns exec ms "$PY" -u "$HERE/emulator.py" --mac $CARD_MAC --ip $CARD_IP --link eni:ms0 --link eni:ms1 \
-    --state "$OUT/ms1" --port 7471 --listen 192.168.200.2 --region-bytes $((1 << 20)) \
-    --hbm-bytes $((256 << 10)) > "$OUT/emulator.out" 2> "$OUT/emulator.err" &
-EMU=$!
-for _ in $(seq 1 600); do
-    grep -q '"ready"' "$OUT/emulator.out" 2>/dev/null && break
-    kill -0 $EMU 2>/dev/null || break
-    sleep 1
-done
-grep -q '"ready"' "$OUT/emulator.out" || { log "Emulator did not start"; tail -30 "$OUT/emulator.err"; exit 1; }
-log "Emulator ready: $(cat "$OUT/emulator.out")"
-
-node() { # gpu, dev, ops (gpu N is cabled to card port N-1)
-    log "gpu$1 ($2): $3"
-    "$PY" -u "$HERE/rxe_node.py" --dev $2 --port $(($1 - 1)) --server 192.168.200.2:7471 --ops "$3" \
-        2>&1 | tee -a "$OUT/gpu$1.log"
-    return ${PIPESTATUS[0]}
+cable() { # cable, GPU interface, memory server, card port
+    local c=$1 g=$2 ms=$3 p=$4
+    ip link add $g type veth peer name p$p netns $ms
+    ip netns exec $ms sysctl -qw net.ipv6.conf.p$p.disable_ipv6=1
+    ip netns exec $ms ethtool -K p$p tx off rx off tso off gso off gro off >/dev/null 2>&1
+    ip netns exec $ms ip link set p$p mtu 1500 up
+    ip netns exec $ms ip addr add 10.0.$c.1$((p + 1))/24 dev p$p
+    sysctl -qw net.ipv6.conf.$g.disable_ipv6=1
+    offloads_off $g
+    ip link set $g mtu 1500 up
+    ip addr add 10.0.$c.2/24 dev $g
+    rdma link add rxe_$g type rxe netdev $g
 }
-rc=0
-node 1 rxe0 "put:a:256,get:a:256,put:b:1024,put:c:4096,get:c:4096,put:d:12" || rc=1
-node 2 rxe1 "get:a:256,get:b:1024,get:c:4096,get:d:12,put:e:3072,get:e:3072" || rc=1
-node 1 rxe0 "get:e:3072" || rc=1
-rdma res show qp >> "$OUT/steps.log" 2>&1
-dmesg | tail -40 > "$OUT/dmesg.txt"
+cable 1 g1a ms1 0
+cable 2 g1b ms2 1
+cable 3 g2a ms2 0
+cable 4 g2b ms1 1
+rdma link show | tee -a "$OUT/setup.log"
 
-"$PY" - "$OUT" <<'EOF' || true
-import sys, json, socket, struct
-s = socket.create_connection(("192.168.200.2", 7471), timeout=60)
-m = json.dumps({"op": "card", "tenant": "default"}).encode()
-s.sendall(struct.pack(">I", len(m)) + m)
-d = b""
-while len(d) < 4 or len(d) < 4 + struct.unpack(">I", d[:4])[0]:
-    d += s.recv(65536)
-card = json.loads(d[4:])
-open(sys.argv[1] + "/card.json", "w").write(json.dumps(card, indent=1))
-print(json.dumps(card))
+json() { "$PY" -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
+ms_entry() { # memory server, card MAC
+    local ms=$1 mac=$2 n=${1#ms}
+    local start="ip netns exec $ms setsid $PY -u $HERE/emulator.py --mac $mac --ip 10.255.0.$n \
+--link eni:p0 --link eni:p1 --state $OUT/$ms --port 7471 --listen 192.168.20$n.2 \
+--region-bytes $((1 << 20)) --hbm-bytes $((256 << 10)) > $OUT/$ms.out 2>> $OUT/$ms.err & echo \$! > $OUT/$ms.pid"
+    printf '"%s": {"start": %s, "ready": %s, "alive": %s}' $ms "$(json "$start")" \
+        "$(json "grep ready $OUT/$ms.out")" "$(json "kill -0 \$(cat $OUT/$ms.pid)")"
+}
+cat > "$OUT/config.json" <<EOF
+{"memory_servers": {$(ms_entry ms1 02:00:00:e7:10:01), $(ms_entry ms2 02:00:00:e7:10:02)},
+ "gpus": {
+  "gpu1": {"run": "", "python": "$PY", "node": "$HERE/rxe_node.py",
+           "paths": ["rxe_g1a@192.168.201.2:7471#0", "rxe_g1b@192.168.202.2:7471#1"]},
+  "gpu2": {"run": "", "python": "$PY", "node": "$HERE/rxe_node.py",
+           "paths": ["rxe_g2a@192.168.202.2:7471#0", "rxe_g2b@192.168.201.2:7471#1"]}}}
 EOF
+"$PY" -c "import json; json.load(open('$OUT/config.json'))" || { log "Bad configuration"; exit 1; }
+
+"$PY" -u "$HERE/cluster_run.py" --config "$OUT/config.json" --out "$OUT"
+rc=$?
+dmesg | tail -60 > "$OUT/dmesg.txt"
 log "Result: $([ $rc = 0 ] && echo PASS || echo FAIL)"
 exit $rc
