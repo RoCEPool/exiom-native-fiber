@@ -1,0 +1,46 @@
+name: rxe
+
+# The U55C emulator against the RoCE stack of Linux (rxe, ibverbs): bench/u55c_emu/rxe_cluster.sh.
+
+on:
+  push:
+    branches: [main]
+    paths: ["exiom/**", "bench/u55c_emu/**", ".github/workflows/rxe.yml"]
+  pull_request:
+    paths: ["exiom/**", "bench/u55c_emu/**", ".github/workflows/rxe.yml"]
+  workflow_dispatch:
+
+jobs:
+  rxe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install rdma-core, pyverbs and rxe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rdma-core ibverbs-utils python3-pyverbs python3-venv iproute2 ethtool
+          sudo modprobe rdma_rxe || { sudo apt-get install -y linux-modules-extra-$(uname -r) && sudo modprobe rdma_rxe; }
+          uname -r; lsmod | grep rxe
+
+      # One Python for the emulator (LiteX) and the GPU side (pyverbs from the system).
+      - name: Install LiteX
+        run: |
+          python3 -m venv --system-site-packages /tmp/venv
+          echo /tmp/venv/bin >> $GITHUB_PATH
+          /tmp/venv/bin/python3 -m pip install setuptools
+          wget -q https://raw.githubusercontent.com/enjoy-digital/litex/master/litex_setup.py
+          PATH=/tmp/venv/bin:$PATH /tmp/venv/bin/python3 litex_setup.py --clone-depth=1 init install
+          /tmp/venv/bin/python3 -c "import migen, litex, pyverbs; print('ok')"
+
+      - name: Run the emulator against rxe
+        run: sudo PYTHON=/tmp/venv/bin/python3 bench/u55c_emu/rxe_cluster.sh /tmp/rxe_cluster
+
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rxe-cluster
+          path: /tmp/rxe_cluster
