@@ -199,7 +199,7 @@ class WideAXI(LiteXModule):
     ``track_writes``): every write taken is acknowledged."""
     def __init__(self, lines, dw=128, ports=1, channels=1, axi_dw=256, version="axi3", cd="hbm",
         cmd_depth=16, rsp_depth=32, max_reads=32, max_writes=16, order_depth=512, hazards=True,
-        base=0, stride=1 << 28, address_width=34, track_writes=False, wdat_depth=4):
+        base=0, stride=1 << 28, address_width=34, track_writes=False, wdat_depth=4, group=8):
         abits = log2_int(lines, need_pow2=False) if lines > 1 else 1
         assert channels & (channels - 1) == 0
         kb    = log2_int(channels)
@@ -239,8 +239,14 @@ class WideAXI(LiteXModule):
         else:
             self.comb += srcs[0].connect(sel)
 
-        # To the channels; the reads in order (port, channel).
-        order = stream.SyncFIFO([("port", pb), ("ch", max(kb, 1))], order_depth, buffered=True)
+        # To the channels, in groups of ``group`` (a register on the way to each group and on the
+        # way back from it: the wide lines do not all meet at one place of the chip). The reads in
+        # order: (port, group) here, the channel in each group.
+        ng   = max(1, channels//group)
+        gsz  = channels//ng
+        gb   = log2_int(gsz) if gsz > 1 else 0
+        ngb  = max(bits_for(ng - 1), 1)
+        order = stream.SyncFIFO([("port", pb), ("g", ngb)], order_depth, buffered=True)
         self.submodules += order
         # Per channel: the commands (line, we), the data of the writes (taken with their command,
         # in their order), the answers of the reads.
@@ -268,44 +274,86 @@ class WideAXI(LiteXModule):
             rfifos.append(rf)
             engines.append(eng)
             self.axi.append(axi)
-        ch   = Signal(max(kb, 1))
-        room = Signal()
-        go   = Signal()
+
+        # Line n: channel n % channels, group (n % channels) // gsz, channel n % gsz in it.
+        ch  = Signal(max(kb, 1))
+        g   = Signal(ngb)
+        go  = Signal()
+        gl  = [("adr", cbits), ("c", max(gb, 1)), ("we", 1), ("data", 8*dw), ("be", dw)]
+        gbufs = [stream.Buffer(gl, pipe_valid=True) for _ in range(ng)]
+        self.submodules += gbufs
         self.comb += [
             ch.eq(sel.adr[:kb] if kb else 0),
-            room.eq(Array(f.sink.ready & (w.sink.ready | ~sel.we) for f, w in zip(cfifos, wfifos))[ch]),
-            go.eq(sel.valid & room & (sel.we | order.sink.ready)),
+            g.eq(ch[gb:] if ng > 1 else 0),
+            go.eq(sel.valid & Array(gbuf.sink.ready for gbuf in gbufs)[g] & (sel.we | order.sink.ready)),
             sel.ready.eq(go),
             order.sink.valid.eq(go & ~sel.we),
             order.sink.port.eq(grant),
-            order.sink.ch.eq(ch),
+            order.sink.g.eq(g),
         ]
-        for k, (f, w) in enumerate(zip(cfifos, wfifos)):
+        for j, gbuf in enumerate(gbufs):
             self.comb += [
-                f.sink.valid.eq(go & (ch == k)),
-                f.sink.adr.eq(sel.adr[kb:] if kb else sel.adr),
-                f.sink.we.eq(sel.we),
-                w.sink.valid.eq(go & (ch == k) & sel.we),
-                w.sink.data.eq(sel.data),
-                w.sink.be.eq(sel.be),
+                gbuf.sink.valid.eq(go & (g == j)),
+                gbuf.sink.adr.eq(sel.adr[kb:] if kb else sel.adr),
+                gbuf.sink.c.eq(ch[:gb] if gb else 0),
+                gbuf.sink.we.eq(sel.we),
+                gbuf.sink.data.eq(sel.data),
+                gbuf.sink.be.eq(sel.be),
             ]
+        gouts = []
+        for j, gbuf in enumerate(gbufs):
+            members = list(range(j*gsz, (j + 1)*gsz))
+            gs  = gbuf.source
+            gorder = stream.SyncFIFO([("c", max(gb, 1))], max(16, gsz*max_reads*2), buffered=True)
+            gout   = stream.Buffer([("data", 8*dw)], pipe_valid=True)
+            self.submodules += gorder, gout
+            gouts.append(gout)
+            ggo = Signal(name=f"ggo{j}")
+            self.comb += [
+                ggo.eq(gs.valid & Array(cfifos[k].sink.ready & (wfifos[k].sink.ready | ~gs.we) for k in members)[gs.c] &
+                    (gs.we | gorder.sink.ready)),
+                gs.ready.eq(ggo),
+                gorder.sink.valid.eq(ggo & ~gs.we),
+                gorder.sink.c.eq(gs.c),
+            ]
+            for i, k in enumerate(members):
+                f, w = cfifos[k], wfifos[k]
+                self.comb += [
+                    f.sink.valid.eq(ggo & (gs.c == i)),
+                    f.sink.adr.eq(gs.adr),
+                    f.sink.we.eq(gs.we),
+                    w.sink.valid.eq(ggo & (gs.c == i) & gs.we),
+                    w.sink.data.eq(gs.data),
+                    w.sink.be.eq(gs.be),
+                ]
+            # The group's answers, in the order of its reads, through a register.
+            go_ = gorder.source
+            gtake = Signal(name=f"gtake{j}")
+            self.comb += [
+                gout.sink.valid.eq(go_.valid & Array(rfifos[k].source.valid for k in members)[go_.c]),
+                gout.sink.data.eq(Array(rfifos[k].source.data for k in members)[go_.c]),
+                gtake.eq(gout.sink.valid & gout.sink.ready),
+                go_.ready.eq(gtake),
+            ]
+            for i, k in enumerate(members):
+                self.comb += rfifos[k].source.ready.eq(gtake & (go_.c == i))
 
-        # Answers: from the channel of the read at the head of the order, through a register, to
-        # its port.
+        # Answers: from the group of the read at the head of the order, through a register, to its
+        # port.
         o   = order.source
         out = stream.Buffer([("data", 8*dw), ("port", pb)], pipe_valid=True)
         self.submodules += out
         take = Signal()
         self.comb += [
-            out.sink.valid.eq(o.valid & Array(r.source.valid for r in rfifos)[o.ch]),
-            out.sink.data.eq(Array(r.source.data for r in rfifos)[o.ch]),
+            out.sink.valid.eq(o.valid & Array(x.source.valid for x in gouts)[o.g]),
+            out.sink.data.eq(Array(x.source.data for x in gouts)[o.g]),
             out.sink.port.eq(o.port),
             take.eq(out.sink.valid & out.sink.ready),
             o.ready.eq(take),
             out.source.ready.eq(Array(p.rsp.ready for p in self.ports)[out.source.port]),
         ]
-        for k, r in enumerate(rfifos):
-            self.comb += r.source.ready.eq(take & (o.ch == k))
+        for j, x in enumerate(gouts):
+            self.comb += x.source.ready.eq(take & (o.g == j))
         for i, p in enumerate(self.ports):
             self.comb += [
                 p.rsp.valid.eq(out.source.valid & (out.source.port == i)),
