@@ -67,7 +67,9 @@ class MemoryServerProcess:
     def start(self):
         cmd = [sys.executable, "-u", os.path.join(ROOT, "bench", "u55c_emu", "emulator.py"),
             "--mac", self.mac, "--ip", self.ip, "--state", self.state, "--port", "0",
-            "--listen", "127.0.0.1", "--region-bytes", str(1 << 20), "--hbm-bytes", str(256 << 10)]
+            "--listen", "127.0.0.1", "--region-bytes", str(1 << 20), "--hbm-bytes", str(256 << 10),
+            # U55C_MEMORY=real: the card's AXI adapters with the models of the HBM and the PCIe.
+            "--memory", os.environ.get("U55C_MEMORY", "ideal")]
         for local, peer in self.cables:
             cmd += ["--link", f"udp:127.0.0.1:{local}>127.0.0.1:{peer}"]
         self.log = open(os.path.join(self.state + ".log"), "a")

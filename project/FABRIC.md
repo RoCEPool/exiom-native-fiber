@@ -481,6 +481,21 @@ status as `FabricRoCE`, so the host channel and the memory tier software drive e
   issued while there is room).
 - DMA (`FabricHost` with `wide_mem` and `wide_host`): a transfer of whole lines to or from the DRAM
   moves one line per cycle, up to `dma_lines` (256) lines in flight: more than a PCIe read takes.
+  Transfers can be queued (`REG_DMA_QUEUE`, 8 at most): the reads of one go while the lines of
+  the one before are written, so transfers that follow each other pay the PCIe latency once.
+- The DRAM and the host memory on the card (`exiom/wide_axi.py`, `WideAXI`): the wide ports on the
+  AXI ports of the HBM (lines striped over pseudo-channels, AXI3 256 bits: all 32 in sys on the
+  card, or in their own clock up to 450 MHz) and of the DMA IP's slave bridge (AXI4 512 bits at
+  250 MHz, its own clock), the reads
+  answered in order per port, a read held while a write of its line is not acknowledged (AXI
+  does not order them), the end of a transfer to the host once its writes are acknowledged.
+  Tested against models of both blocks (`test_wide_axi.py`, with a check that the test sees the
+  read-after-write hazard without the table); bandwidth in `PLATFORM.md`. Per channel only the
+  line and direction of a command cross to the channel; the data of a write goes in a FIFO of
+  its own, its beats sent once its address has gone. Yosys (CI) on the first version: a channel's
+  compare of a read with the writes in flight was its longest path (9 levels; 11 on the PCIe
+  bridge with 32 writes in flight): two register stages now (6 and 9), and 32 channels with a
+  line-wide command FIFO each took 214k LUTs as memory, hence the narrower FIFOs.
 
 Measured in simulation (`test_fabric_roce_wide.py`, `test_fabric_host_wide.py`), bytes per cycle:
 

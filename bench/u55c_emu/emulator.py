@@ -77,18 +77,19 @@ class FileNVMeStore:
 # Host memory (CPU side) ---------------------------------------------------------------------------
 
 class LineCPU:
-    """Words of the host memory, in lines of ``dw`` bytes (the bounce buffer of the driver)."""
-    def __init__(self, mem, dw):
-        self.mem = mem
-        self.per = dw//4
+    """Words of the host memory, in lines of ``dw`` bytes (the bounce buffer of the driver):
+    ``view``, the card's ``host_view`` (``get``/``set`` of a line)."""
+    def __init__(self, view, dw):
+        self.view = view
+        self.per  = dw//4
 
     def read(self, word):
-        return ((yield self.mem[word//self.per]) >> (32*(word % self.per))) & 0xffffffff
+        return ((yield from self.view.get(word//self.per)) >> (32*(word % self.per))) & 0xffffffff
 
     def write(self, word, value):
-        line  = (yield self.mem[word//self.per])
+        line  = (yield from self.view.get(word//self.per))
         shift = 32*(word % self.per)
-        yield self.mem[word//self.per].eq((line & ~(0xffffffff << shift)) | (value << shift))
+        yield from self.view.set(word//self.per, (line & ~(0xffffffff << shift)) | (value << shift))
         yield
 
 # Host loop ----------------------------------------------------------------------------------------
@@ -150,7 +151,7 @@ class EmuManager(ConnectionManager):
 class Emulator:
     def __init__(self, mac, ip, links, state, port=0, host="0.0.0.0", tenant="default", pd=1,
         rkey=0x00c0ffee, va=0x7f0000000000, region_bytes=4 << 20, hbm_bytes=1 << 20, qps=8,
-        lease=1.0, flush_every=0.0, service_every=64, log=print):
+        lease=1.0, flush_every=0.0, service_every=64, log=print, memory="ideal"):
         os.makedirs(state, exist_ok=True)
         self.links  = links
         self.stop   = threading.Event()
@@ -160,8 +161,8 @@ class Emulator:
         self.flush_every   = flush_every
         self.service_every = service_every
         self.card   = card = U55CCard(mac=mac, ip=ip, hbm_bytes=hbm_bytes, qps=qps,
-            pt_entries=max(64, region_bytes//4096))
-        self.driver = CardDriver(card.host.bus, LineCPU(card.hostmem.mem, card.dw), buffer=0)
+            pt_entries=max(64, region_bytes//4096), memory=memory)
+        self.driver = CardDriver(card.host.bus, LineCPU(card.host_view, card.dw), buffer=0)
         self.nvme    = FileNVMeStore(os.path.join(state, "nvme.img"), card.page_bytes)
         self.journal = Journal.load(os.path.join(state, "journal.jsonl"))
         self.recovered = bool(self.journal.records)
@@ -270,8 +271,10 @@ class Emulator:
         # The simulation holds the interpreter all the time: hand it to the threads of the
         # connection exchange every 0.5 ms rather than 5 ms, or each request waits seconds.
         sys.setswitchinterval(0.0005)
-        run_simulation(self.card, {"sys": [self._host()], "eth0": [self._port(0)], "eth1": [self._port(1)]},
-            clocks={"sys": 10, "eth0": 6, "eth1": 6})
+        gens = {"sys": [self._host()], "eth0": [self._port(0)], "eth1": [self._port(1)]}
+        for domain, extra in self.card.generators().items():
+            gens.setdefault(domain, []).extend(extra)
+        run_simulation(self.card, gens, clocks=dict({"sys": 10, "eth0": 6, "eth1": 6}, **self.card.clocks(10)))
         if self.tcp is not None:
             self.tcp.close()
 
@@ -293,12 +296,14 @@ def main():
     p.add_argument("--region-bytes", type=int, default=4 << 20, help="Region of the tenant (NVMe backed).")
     p.add_argument("--hbm-bytes",    type=int, default=1 << 20, help="HBM of the model (resident pages).")
     p.add_argument("--flush-every",  type=float, default=0.0, help="Seconds between flushes (0: on demand).")
+    p.add_argument("--memory", default="ideal", choices=("ideal", "real"),
+        help="HBM and PCIe: ideal models, or the card's AXI adapters and models of the blocks (card.py).")
     a = p.parse_args()
     assert len(a.link) == 2, "Two cables: --link for port 0, then port 1."
     card = (parse_mac(a.mac), parse_ip(a.ip))
     emu = Emulator(card[0], card[1], [open_link(s, card) for s in a.link], a.state,
         port=a.port, host=a.listen, region_bytes=a.region_bytes, hbm_bytes=a.hbm_bytes,
-        flush_every=a.flush_every)
+        flush_every=a.flush_every, memory=a.memory)
     def announce():
         emu.ready.wait()
         print(json.dumps(dict(ready=True, tcp=list(emu.tcp.address), recovered=emu.recovered)), flush=True)

@@ -345,6 +345,23 @@ class CardDriver:
                 return (status >> 4) & 0xf, (yield from self.bus.read(h.REG_DMA_DONE))
         raise TimeoutError("DMA not done.")
 
+    def dma_queue(self, host_word, gadr, words, direction):
+        """Queue a wide transfer (whole lines of this node); returns False if refused (the queue
+        full, or not whole lines). Its turn: the count of ``dma_queued`` before it plus one."""
+        before = (yield from self.bus.read(h.REG_DMA_QINFO)) >> 8
+        yield from self._regs([(h.REG_DMA_HOST_LO, host_word), (h.REG_DMA_HOST_HI, host_word >> 32),
+            (h.REG_DMA_GADR_LO, gadr), (h.REG_DMA_GADR_HI, gadr >> 32), (h.REG_DMA_WORDS, words),
+            (h.REG_DMA_DIR, direction), (h.REG_DMA_QUEUE, 1)])
+        return ((yield from self.bus.read(h.REG_DMA_QINFO)) >> 8) == before
+
+    def dma_free(self):
+        """Free places of the queue of transfers."""
+        return (yield from self.bus.read(h.REG_DMA_QINFO)) & 0xff
+
+    def dma_completed(self):
+        """Transfers of the queue done since the start (32 bits, in order)."""
+        return (yield from self.bus.read(h.REG_DMA_QDONE))
+
     def read_frame(self, frame, length):
         status, done = yield from self.dma(self.buffer, frame, length//4, h.DMA_TO_HOST)
         assert status == 0, f"DMA error {status} after {done} words."

@@ -24,7 +24,15 @@ retransmission from the oldest packet not acknowledged on a sequence NAK or afte
 Cases: ``write``, ``read``, ``mixed`` (half the queue pairs of each port write, half read). With
 ``miss_ratio`` > 0, that fraction of the region's pages is not in the HBM at any time (accesses
 uniform over the region): the host model brings a page in ``miss_us`` after its miss is reported
-(its data: already in the HBM), then takes another one out, as the memory tier does.
+(the read of the NVMe), by a DMA of the card from the host memory to the HBM (``FabricHost``,
+through the PCIe model; with ``--no-miss-dma``: the page table alone, its data already in the HBM),
+then takes another one out, as the memory tier does.
+
+Memories (``--memory``): ``ideal`` (``WideMemory``: a command a cycle per port, a fixed latency) or
+``real`` (the card's AXI adapters, ``exiom.wide_axi.WideAXI``, and the models of the HBM and the
+PCIe behind them, ``models.py``: ``--hbm-channels`` pseudo-channels (32: the 16 GB), their AXI
+ports at ``--hbm-mhz`` (250 by default; the HBM IP takes 225 to 450), refresh, turnarounds, rows; the PCIe at 250 MHz with ``--pcie-us`` of latency, ``--pcie-tags`` reads in
+flight, 13 GB/s each way).
 
 Reported (JSON): goodput (payload bytes completed per second of card time, over the measurement
 window, after ``warmup_us``), per port and per direction; message latency (p50, p90, p99, max);
@@ -50,6 +58,7 @@ from exiom.roce import (ROCE_PORT, ROCE_ICRC_SEED, ROCE_ICRC_MASKED, ROCE_WRITE_
     ROCE_READ_RESP_LAST, ROCE_READ_RESP_ONLY, ROCE_ACK, ROCE_NAK_SEQUENCE)
 from exiom.wide import frame_beats
 from exiom.tier import CardDriver
+from exiom.host import DMA_TO_FABRIC
 
 from bench.u55c_emu.card     import U55CCard
 from bench.u55c_emu.emulator import LineCPU
@@ -326,16 +335,25 @@ class QueuePair:
 
 class Bench:
     def __init__(self, case, qps=4, msg_kib=64, pmtu=4096, window=48, ack_every=8, reads=2, sim_us=150.0,
-        warmup_us=30.0, timeout_us=40.0, miss_ratio=0.0, miss_us=2.0, hbm_kib=1024, slots=4, seed=1):
+        warmup_us=30.0, timeout_us=40.0, miss_ratio=0.0, miss_us=2.0, hbm_kib=1024, slots=4, seed=1,
+        memory="ideal", hbm_channels=32, pcie_tags=64, pcie_us=1.0, miss_dma=True, hbm_model=None, hbm_clock="hbm", hbm_mhz=250):
         self.case, self.pmtu, self.window, self.ack_every, self.reads = case, pmtu, window, ack_every, reads
         self.msg = msg_kib*1024
         self.sim_ns, self.warm_ns, self.timeout_ns = sim_us*1e3, warmup_us*1e3, timeout_us*1e3
         self.miss_ratio, self.miss_ns = miss_ratio, miss_us*1e3
         self.stopping = False
+        self.memory, self.miss_dma = memory, miss_dma
         self.card = card = U55CCard(mac=CARD_MAC, ip=CARD_IP, hbm_bytes=hbm_kib*1024, qps=2*qps,
-            pt_entries=hbm_kib//4, page_bits=12, pmtu=pmtu, slots=slots)
+            pt_entries=hbm_kib//4, page_bits=12, pmtu=pmtu, slots=slots, memory=memory,
+            hbm_channels=hbm_channels, pcie_tags=pcie_tags, hbm_model=hbm_model, hbm_clock=hbm_clock, hbm_mhz=hbm_mhz,
+            pcie_model=dict(rd_latency=int(round(pcie_us*250))))
         card.roce_slots = slots
-        self.driver = CardDriver(card.host.bus, LineCPU(card.hostmem.mem, card.dw), buffer=0)
+        self.mem_config = dict(memory=memory, miss_dma=miss_dma)
+        if memory == "real":
+            self.mem_config.update(hbm_channels=hbm_channels, hbm_mhz=card.hbm_mhz,
+                hbm_model=card.hbm_model.p,
+                pcie_mhz=250, pcie_model=card.pcie_model.p)
+        self.driver = CardDriver(card.host.bus, LineCPU(card.host_view, card.dw), buffer=0)
         self.pages = hbm_kib//4
         self.region = self.pages*4096
         self.rng = random.Random(seed)
@@ -384,29 +402,72 @@ class Bench:
         # The data the region holds at the start, straight into the HBM model.
         per = card.dw
         for line in range(self.region//per):
-            yield card.hbm.mem[line].eq(int.from_bytes(self.initial[line*per:(line + 1)*per], "little"))
+            yield from card.hbm_view.set(line, int.from_bytes(self.initial[line*per:(line + 1)*per], "little"))
         self.t0 = self.now_sys = 0
         self.ready = True
-        pending = []   # (due ns, entry)
+        pending  = []   # (due ns, entry): misses, their pages read from the NVMe.
+        inflight = []   # (turn, entry, host page, ns): transfers of the DMA queue.
+        slots    = list(range(card.host_bytes//card.page_bytes))   # Pages of the host buffer.
+        queued   = 0
         cycle = 0
         while not self.done:
             yield
             cycle += 1
             now = self.eth_now
             if self.miss_ratio > 0 and cycle % 32 == 0:
+                busy = {e for _, e in pending} | {e for _, e, _, _ in inflight}
                 for entry in (yield from d.misses()):
-                    if entry not in [e for _, e in pending]:
+                    if entry not in busy:
                         pending.append((now + self.miss_ns, entry))
+                        self.miss_seen[entry] = now
+                        busy.add(entry)
                 for due, entry in list(pending):
-                    if now >= due:
+                    if now < due:
+                        continue
+                    if self.miss_dma:
+                        # The page from the NVMe in a page of the host memory (what the HBM frame
+                        # held when it went out), then a transfer of the card's DMA queue into the
+                        # HBM frame: several in flight.
+                        if not slots or len(inflight) >= 8:
+                            break
                         pending.remove((due, entry))
-                        yield from d.set_pt(entry, card.frame(entry), 1)
-                        out.discard(entry)
-                        # Another page out: the same fraction stays out of the HBM.
-                        victim = self.rng.choice([i for i in range(self.pages) if i not in out])
-                        out.add(victim)
-                        yield from d.set_pt(victim, card.frame(victim), 0)
-                        self.evictions += 1
+                        slot = slots.pop()
+                        per = card.dw
+                        lines = card.page_bytes//per
+                        for k in range(lines):
+                            v = yield from card.hbm_view.get(entry*lines + k)
+                            yield from card.host_view.set(slot*lines + k, v)
+                        ok = yield from d.dma_queue(slot*card.page_bytes//4, card.frame(entry), card.page_bytes//4,
+                            DMA_TO_FABRIC)
+                        if not ok:
+                            self.errors.append(dict(dma_status="refused", entry=entry))
+                            slots.append(slot)
+                            continue
+                        queued += 1
+                        inflight.append((queued, entry, slot, self.eth_now))
+                    else:
+                        pending.remove((due, entry))
+                        yield from self._page_in(entry, out)
+                if inflight:
+                    completed = yield from d.dma_completed()
+                    while inflight and inflight[0][0] <= completed:
+                        _, entry, slot, t0 = inflight.pop(0)
+                        self.dma_ns.append(self.eth_now - t0)
+                        slots.append(slot)
+                        yield from self._page_in(entry, out)
+
+    def _page_in(self, entry, out):
+        """Page ``entry`` in (its data in its frame), another one out."""
+        d, card = self.driver, self.card
+        now = self.eth_now
+        yield from d.set_pt(entry, card.frame(entry), 1)
+        self.miss_service_ns.append(now - self.miss_seen.pop(entry, now))
+        out.discard(entry)
+        # Another page out: the same fraction stays out of the HBM.
+        victim = self.rng.choice([i for i in range(self.pages) if i not in out])
+        out.add(victim)
+        yield from d.set_pt(victim, card.frame(victim), 0)
+        self.evictions += 1
 
     # Ports.
 
@@ -486,6 +547,7 @@ class Bench:
 
     def run(self):
         self.ready, self.done, self.eth_now, self.evictions = False, False, 0.0, 0
+        self.miss_seen, self.miss_service_ns, self.dma_ns = {}, [], []
         self.by_qpn = {q.qpn: q for p in self.qps for q in p}
         self.rx_frames, self.tx_frames = [0, 0], [0, 0]
         self.rx_bytes, self.tx_payload = [0, 0], [0, 0]
@@ -511,6 +573,8 @@ class Bench:
         def final():
             while not self.done:
                 yield
+            for _ in range(500):   # Writes still in the HBM's adapter.
+                yield
             r = self.card.roce
             for name in ("rx_packets", "icrc_errors", "busy_drops", "qp_drops", "duplicates", "writes", "reads",
                          "acks", "naks", "misses", "tx_stalls", "fast_lines", "ignored"):
@@ -535,7 +599,7 @@ class Bench:
                             continue
                         got = bytearray()
                         for line in range(off//per, (off + len(data))//per):
-                            got += (yield self.card.hbm.mem[line]).to_bytes(per, "little")
+                            got += (yield from self.card.hbm_view.get(line)).to_bytes(per, "little")
                         if bytes(got) != data:
                             bad += 1
                             chunks = []
@@ -574,11 +638,21 @@ class Bench:
             counters["write_data_errors"] = bad
         from test.fabric_sim import run_simulation
         t = time.time()
-        run_simulation(self.card, {"sys": [self.host(), final(), sampler()], "eth0": [self.port(0)], "eth1": [self.port(1)]},
-            clocks=SIM)
+        gens = {"sys": [self.host(), final(), sampler()], "eth0": [self.port(0)], "eth1": [self.port(1)]}
+        for domain, extra in self.card.generators().items():
+            gens.setdefault(domain, []).extend(extra)
+        run_simulation(self.card, gens, clocks=dict(SIM, **self.card.clocks(SIM["sys"])))
         counters["fast_lines_window"] = lines.get("end", 0) - lines.get("start", 0)
         counters["written_lines_window"] = lines.get("written", 0)
         return self.report(counters, time.time() - t)
+
+    @staticmethod
+    def pct(ns):
+        xs = sorted(x/1e3 for x in ns)
+        if not xs:
+            return None
+        pick = lambda q: round(xs[min(len(xs) - 1, int(q*len(xs)))], 2)
+        return dict(n=len(xs), p50=pick(0.5), p90=pick(0.9), p99=pick(0.99), max=round(xs[-1], 2))
 
     def report(self, counters, wall):
         win = (self.sim_ns - self.warm_ns)
@@ -619,8 +693,12 @@ class Bench:
             card=counters,
             errors=dict(read_data=sum(q.read_errors for q in qps), write_data=counters.get("write_data_errors"),
                         bad_frames=len([e for e in self.errors if e.get("bad_frame")]),
-                        remote_naks=len([e for e in self.errors if "nak" in e])),
+                        remote_naks=len([e for e in self.errors if "nak" in e]),
+                        dma=len([e for e in self.errors if "dma_status" in e])),
             write_mismatch=self.mismatch[:6],
+            memory_config=self.mem_config,
+            miss_service_us=self.pct(self.miss_service_ns), dma_us=self.pct(self.dma_ns),
+            models=dict(hbm=self.card.hbm_model.stats, pcie=self.card.pcie_model.stats) if self.memory == "real" else None,
             sim_wall_s=round(wall, 1),
         )
         return r
@@ -639,10 +717,20 @@ def main():
     p.add_argument("--miss-ratio", type=float, default=0.0)
     p.add_argument("--miss-us", type=float, default=2.0)
     p.add_argument("--slots", type=int, default=4, help="Receive slots of the target.")
+    p.add_argument("--memory", default="ideal", choices=("ideal", "real"))
+    p.add_argument("--hbm-channels", type=int, default=32)
+    p.add_argument("--hbm-clock", default="hbm", choices=("hbm", "sys"),
+        help="AXI clock of the HBM ports: hbm (--hbm-mhz, a crossing per channel) or sys (195.3125 MHz; the IP refuses it).")
+    p.add_argument("--hbm-mhz", type=float, default=250, help="AXI clock of the HBM (the IP takes 225 to 450).")
+    p.add_argument("--pcie-tags", type=int, default=64)
+    p.add_argument("--pcie-us", type=float, default=1.0)
+    p.add_argument("--no-miss-dma", action="store_true", help="Misses served by the page table alone.")
     p.add_argument("--out", default=None, help="Append the result (JSON line) to this file.")
     a = p.parse_args()
     r = Bench(a.case, qps=a.qps, msg_kib=a.msg_kib, pmtu=a.pmtu, window=a.window, reads=a.reads, sim_us=a.sim_us,
-              warmup_us=a.warmup_us, timeout_us=a.timeout_us, miss_ratio=a.miss_ratio, miss_us=a.miss_us, slots=a.slots).run()
+              warmup_us=a.warmup_us, timeout_us=a.timeout_us, miss_ratio=a.miss_ratio, miss_us=a.miss_us, slots=a.slots,
+              memory=a.memory, hbm_channels=a.hbm_channels, hbm_clock=a.hbm_clock, hbm_mhz=a.hbm_mhz, pcie_tags=a.pcie_tags, pcie_us=a.pcie_us,
+              miss_dma=not a.no_miss_dma).run()
     line = json.dumps(r)
     print(line, flush=True)
     if a.out:

@@ -112,6 +112,52 @@ class TestFabricHostWide(unittest.TestCase):
                 self.assertGreater(lines/cycles, 0.85)
         run_simulation(dut, generator())
 
+    def test_dma_queue(self):
+        """Transfers queued: in order, the reads of one while the one before is written (the PCIe
+        latency paid once), one direction at a time, refused when not whole lines."""
+        dut = WideHostDUT(pcie_latency=200)
+        def generator():
+            d = driver(dut)
+            pages = [pattern(PAGE, salt=10 + i) for i in range(4)]
+            for i, page in enumerate(pages):
+                for line in range(PAGE//64):
+                    yield dut.hostmem.mem[BUFFER//16 + i*PAGE//64 + line].eq(
+                        int.from_bytes(page[64*line:64*(line + 1)], "little"))
+            self.assertEqual((yield from d.dma_free()), 8)
+            # Four pages to the DRAM, then two back to the host (the other way: after them).
+            for i in range(4):
+                ok = yield from d.dma_queue(BUFFER + i*PAGE//4, FRAMES[i], PAGE//4, DMA_TO_FABRIC)
+                self.assertTrue(ok)
+            for i in range(2):
+                ok = yield from d.dma_queue(BUFFER + (4 + i)*PAGE//4, FRAMES[3 - i], PAGE//4, DMA_TO_HOST)
+                self.assertTrue(ok)
+            # Not whole lines: refused.
+            self.assertFalse((yield from d.dma_queue(BUFFER + 1, FRAMES[0], PAGE//4, DMA_TO_FABRIC)))
+            cycles = 0
+            done4 = None
+            while (yield from d.dma_completed()) < 6:
+                cycles += 1
+                if done4 is None and (yield from d.dma_completed()) >= 4:
+                    done4 = cycles
+                yield
+            for i in range(4):
+                self.assertEqual((yield from dram_bytes(dut, FRAMES[i], PAGE)), pages[i])
+            for i in range(2):
+                got = bytearray()
+                for line in range(PAGE//64):
+                    got += (yield dut.hostmem.mem[BUFFER//16 + (4 + i)*PAGE//64 + line]).to_bytes(64, "little")
+                self.assertEqual(bytes(got), pages[3 - i])
+            self.assertEqual((yield from d.dma_free()), 8)
+            self.assertEqual((yield from d.dma_completed()), 6)
+            self.assertEqual(((yield from dut.card.bus.read(REG_DMA_QINFO)) >> 8), 1)
+            # The legacy register: through the queue, done in its turn.
+            status, done = yield from d.dma(BUFFER, FRAMES[1], PAGE//4, DMA_TO_HOST)
+            self.assertEqual((status, done), (FABRIC_OK, PAGE//4))
+            self.assertEqual((yield from d.dma_completed()), 7)
+            print(f"\n[wide] 4 pages queued to the DRAM in about {done4} polls (PCIe latency 200 cycles, "
+                  f"256 lines)")
+        run_simulation(dut, generator())
+
     def test_tiers_through_the_card(self):
         # 8 pages of 4 KiB on 4 frames of the DRAM: misses, evictions, write backs by the wide
         # DMA while the network card writes and reads 32 KiB.
