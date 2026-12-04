@@ -45,10 +45,14 @@ CONFIGS = {
     "roce128_195": (128, 195.3125),
     "roce64_390":  (64,  390.625),
     "eth128_195":  (128, 195.3125),
+    "chip128_195": (128, 195.3125),
 }
 
 def is_eth(name):
     return name.startswith("eth")
+
+def is_chip(name):
+    return name.startswith("chip")
 
 TCL = """\
 set name   [lindex $argv 0]
@@ -83,7 +87,7 @@ which vivado > tool.txt 2>&1; vivado -version >> tool.txt 2>&1
 jobs=$(( $(nproc) / {n} )); [ $jobs -lt 1 ] && jobs=1
 for name in {names}; do
   (echo "$name started $(date -u +%FT%TZ)" >> progress.txt
-   tcl=run.tcl; case $name in eth*) tcl=run_eth.tcl;; esac
+   tcl=run.tcl; case $name in eth*) tcl=run_eth.tcl;; chip*) tcl=run_chip.tcl;; esac
    vivado -mode batch -nojournal -log $name/vivado.log -source $tcl -tclargs $name {part} $jobs > /dev/null 2>&1
    echo "$name finished $(date -u +%FT%TZ) rc=$?" >> progress.txt) &
 done
@@ -102,6 +106,63 @@ CMAC_TIED = ["gt_loopback_in", "gtwiz_reset_tx_datapath", "gtwiz_reset_rx_datapa
     "ctl_tx_pause_enable", *[f"ctl_tx_pause_quanta{k}" for k in range(9)],
     *[f"ctl_tx_pause_refresh_timer{k}" for k in range(9)], "ctl_tx_pause_req", "ctl_tx_resend_pause",
     "tx_preamblein", "core_drp_reset", "drp_addr", "drp_di", "drp_en", "drp_we"]
+
+def add_macs(self, eth, init_clk, rst):
+    """The two 100G MACs (cmac_usplus IP, made by the Tcl script) on the ports ``eth.rx``/``eth.tx``
+    of ``self`` (domains eth0, eth1: the MACs' user clocks); their pins added to ``self.ios``."""
+    from functools import reduce
+    from operator import or_
+    from migen import ClockDomainsRenamer, Signal, Instance, Cat, Mux
+    from litex.soc.interconnect import stream
+    for i in range(2):
+        rx, tx = eth.rx[i], eth.tx[i]
+        usrclk  = Signal(name=f"eth{i}_clk")
+        usr_rst = Signal(name=f"eth{i}_rst")
+        rkeep   = Signal(64)
+        tkeep   = Signal(64)
+        one     = Signal(65)
+        pins = {k: Signal(n, name=f"gt{i}_{k}") for k, n in
+            (("rxp", 4), ("rxn", 4), ("txp", 4), ("txn", 4), ("refclk_p", 1), ("refclk_n", 1))}
+        self.ios |= set(pins.values())
+        # Registers between the ports and the MAC both ways (the MAC's AXI4-Stream
+        # side has logic of its own on them).
+        r_valid, r_data, r_last, r_keep = Signal(), Signal(512), Signal(), Signal(64)
+        t_buf = ClockDomainsRenamer(f"eth{i}")(stream.Buffer([("data", 512), ("keep", 64)]))
+        self.add_module(name=f"tx_mac{i}", module=t_buf)
+        eth_sync = getattr(self.sync, f"eth{i}")
+        eth_sync += [rx.valid.eq(r_valid), rx.data.eq(r_data), rx.last.eq(r_last)]
+        self.comb += [
+            t_buf.sink.valid.eq(tx.valid), t_buf.sink.data.eq(tx.data), t_buf.sink.last.eq(tx.last),
+            t_buf.sink.keep.eq(tkeep), tx.ready.eq(t_buf.sink.ready),
+        ]
+        self.comb += [
+            getattr(self, f"cd_eth{i}").clk.eq(usrclk),
+            getattr(self, f"cd_eth{i}").rst.eq(usr_rst),
+        ]
+        # Contiguous keep (ones from byte 0): the bytes are where its ones end, found
+        # by its edge then an OR per bit (a few levels, at 322 MHz).
+        eth_sync += rx.bytes.eq(Cat(*[reduce(or_, [rkeep[m - 1] & (~rkeep[m] if m < 64 else 1)
+                for m in range(1, 65) if (m >> b) & 1]) for b in range(7)]))
+        self.comb += [
+            one.eq(1 << tx.bytes),
+            tkeep.eq(Mux(tx.last, (one - 1)[:64], (1 << 64) - 1)),
+        ]
+        self.specials += Instance(f"cmac_usplus_{i}",
+            i_gt_rxp_in=pins["rxp"], i_gt_rxn_in=pins["rxn"],
+            o_gt_txp_out=pins["txp"], o_gt_txn_out=pins["txn"],
+            i_gt_ref_clk_p=pins["refclk_p"], i_gt_ref_clk_n=pins["refclk_n"],
+            i_init_clk=init_clk, i_sys_reset=rst,
+            o_gt_txusrclk2=usrclk, i_rx_clk=usrclk,
+            o_usr_tx_reset=usr_rst,
+            o_rx_axis_tvalid=r_valid, o_rx_axis_tdata=r_data, o_rx_axis_tlast=r_last,
+            o_rx_axis_tkeep=rkeep,
+            o_tx_axis_tready=t_buf.source.ready, i_tx_axis_tvalid=t_buf.source.valid,
+            i_tx_axis_tdata=t_buf.source.data, i_tx_axis_tlast=t_buf.source.last,
+            i_tx_axis_tkeep=t_buf.source.keep, i_tx_axis_tuser=0,
+            i_ctl_tx_enable=1, i_ctl_rx_enable=1, i_drp_clk=init_clk,
+            **{f"i_{port}": 0 for port in CMAC_TIED},
+        )
+
 
 class EthTop:
     """The whole chip for timing: two 100G MACs (cmac_usplus IP, AXI4-Stream, 64 bytes at
@@ -149,54 +210,7 @@ class EthTop:
                 ]
 
                 # MACs.
-                for i in range(2):
-                    rx, tx = eth.rx[i], eth.tx[i]
-                    usrclk  = Signal(name=f"eth{i}_clk")
-                    usr_rst = Signal(name=f"eth{i}_rst")
-                    rkeep   = Signal(64)
-                    tkeep   = Signal(64)
-                    one     = Signal(65)
-                    pins = {k: Signal(n, name=f"gt{i}_{k}") for k, n in
-                        (("rxp", 4), ("rxn", 4), ("txp", 4), ("txn", 4), ("refclk_p", 1), ("refclk_n", 1))}
-                    self.ios |= set(pins.values())
-                    # Registers between the ports and the MAC both ways (the MAC's AXI4-Stream
-                    # side has logic of its own on them).
-                    r_valid, r_data, r_last, r_keep = Signal(), Signal(512), Signal(), Signal(64)
-                    t_buf = ClockDomainsRenamer(f"eth{i}")(stream.Buffer([("data", 512), ("keep", 64)]))
-                    self.add_module(name=f"tx_mac{i}", module=t_buf)
-                    eth_sync = getattr(self.sync, f"eth{i}")
-                    eth_sync += [rx.valid.eq(r_valid), rx.data.eq(r_data), rx.last.eq(r_last)]
-                    self.comb += [
-                        t_buf.sink.valid.eq(tx.valid), t_buf.sink.data.eq(tx.data), t_buf.sink.last.eq(tx.last),
-                        t_buf.sink.keep.eq(tkeep), tx.ready.eq(t_buf.sink.ready),
-                    ]
-                    self.comb += [
-                        getattr(self, f"cd_eth{i}").clk.eq(usrclk),
-                        getattr(self, f"cd_eth{i}").rst.eq(usr_rst),
-                    ]
-                    # Contiguous keep (ones from byte 0): the bytes are where its ones end, found
-                    # by its edge then an OR per bit (a few levels, at 322 MHz).
-                    eth_sync += rx.bytes.eq(Cat(*[reduce(or_, [rkeep[m - 1] & (~rkeep[m] if m < 64 else 1)
-                            for m in range(1, 65) if (m >> b) & 1]) for b in range(7)]))
-                    self.comb += [
-                        one.eq(1 << tx.bytes),
-                        tkeep.eq(Mux(tx.last, (one - 1)[:64], (1 << 64) - 1)),
-                    ]
-                    self.specials += Instance(f"cmac_usplus_{i}",
-                        i_gt_rxp_in=pins["rxp"], i_gt_rxn_in=pins["rxn"],
-                        o_gt_txp_out=pins["txp"], o_gt_txn_out=pins["txn"],
-                        i_gt_ref_clk_p=pins["refclk_p"], i_gt_ref_clk_n=pins["refclk_n"],
-                        i_init_clk=init_clk, i_sys_reset=rst,
-                        o_gt_txusrclk2=usrclk, i_rx_clk=usrclk,
-                        o_usr_tx_reset=usr_rst,
-                        o_rx_axis_tvalid=r_valid, o_rx_axis_tdata=r_data, o_rx_axis_tlast=r_last,
-                        o_rx_axis_tkeep=rkeep,
-                        o_tx_axis_tready=t_buf.source.ready, i_tx_axis_tvalid=t_buf.source.valid,
-                        i_tx_axis_tdata=t_buf.source.data, i_tx_axis_tlast=t_buf.source.last,
-                        i_tx_axis_tkeep=t_buf.source.keep, i_tx_axis_tuser=0,
-                        i_ctl_tx_enable=1, i_ctl_rx_enable=1, i_drp_clk=init_clk,
-                        **{f"i_{port}": 0 for port in CMAC_TIED},
-                    )
+                add_macs(self, eth, init_clk, rst)
 
                 # Configuration in: a shift register.
                 ins = []
@@ -229,6 +243,112 @@ class EthTop:
                 self.sync += obs.eq(reduce(xor, [part[j] for j in range(w)]))
 
         return _EthTop()
+
+class ChipTop:
+    """The whole chip as the card has it (bench/u55c_emu/card.py, ``memory="real"``): the two 100G
+    MACs and the ports, the wide RoCE target, the host's registers and DMA (``FabricHost``, with
+    its queue), the word path; the HBM on all 32 pseudo-channels (``WideAXI``, AXI3 in the clock
+    ``hbm``, 250 MHz from the pin hbm_clk: the IP takes 225 to 450) of the HBM IP (``hbm_wrap``) and the host memory through the AXI slave bridge of the PCIe DMA IP
+    (``pcie_wrap``, AXI4 512 bits in its clock ``pcie``, 250 MHz). The wrappers are written on the
+    run's host from the IPs' templates (``ipwrap.py``). The registers are written through their
+    bus from a shift register fed by one pin; what comes out (bus answers, counters, the HBM's
+    temperature flag, the PCIe link) goes to one pin through a XOR. Pins: the MACs' GTs and
+    reference clocks, the PCIe's lanes, reference clock and reset, sys_clk, init_clk (100 MHz: the
+    MACs', the HBM's reference and APB), rst, cfg_in, obs."""
+    def __new__(cls, dw=128, qps=16, mrs=16, pt_entries=1024, hbm_channels=32):
+        from functools import reduce
+        from operator import xor
+        from migen import ClockDomain, Signal, Instance, Cat
+        from litex.gen import LiteXModule
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+        from bench.u55c_emu.card import U55CCard
+
+        class _ChipTop(LiteXModule):
+            def __init__(self):
+                self.cd_sys  = cd_sys  = ClockDomain("sys")
+                self.cd_eth0 = ClockDomain("eth0")
+                self.cd_eth1 = ClockDomain("eth1")
+                self.cd_pcie = cd_pcie = ClockDomain("pcie")
+                self.cd_hbm  = cd_hbm  = ClockDomain("hbm")
+                hbm_clk  = Signal(name="hbm_clk")
+                sys_clk  = Signal(name="sys_clk")
+                rst      = Signal(name="rst")
+                init_clk = Signal(name="init_clk")
+                cfg_in   = Signal(name="cfg_in")
+                obs      = Signal(name="obs")
+                self.comb += [cd_sys.clk.eq(sys_clk), cd_sys.rst.eq(rst)]
+                self.ios = {sys_clk, rst, init_clk, cfg_in, obs, hbm_clk}
+                self.comb += [cd_hbm.clk.eq(hbm_clk), cd_hbm.rst.eq(rst)]
+
+                self.card = card = U55CCard(mac=0x020000e71000, ip=0x0a000001, dw=dw, hbm_bytes=16 << 30,
+                    host_bytes=1 << 40, qps=qps, mrs=mrs, pt_entries=pt_entries, page_bits=21, pmtu=4096,
+                    memory="real", hbm_channels=hbm_channels, hbm_clock="hbm", hbm_mhz=250, crc_impl="xor")
+                add_macs(self, card.eth, init_clk, rst)
+
+                # HBM: the AXI ports of the adapter on the IP's, in hbm.
+                hbm_ios = dict(i_aclk=hbm_clk, i_aresetn=~rst, i_ref_clk=init_clk, i_apb_clk=init_clk,
+                    i_apb_resetn=~rst)
+                cattrip = Signal()
+                hbm_ios["o_cattrip"] = cattrip
+                to_slave = {("aw", f) for f in ("addr", "burst", "id", "len", "size", "valid")} | \
+                           {("w", f) for f in ("data", "strb", "last", "valid")} | {("b", "ready")} | \
+                           {("ar", f) for f in ("addr", "burst", "id", "len", "size", "valid")} | {("r", "ready")}
+                fields = {"aw": ("addr", "burst", "id", "len", "size", "valid", "ready"),
+                          "w": ("data", "strb", "last", "valid", "ready"), "b": ("id", "resp", "valid", "ready"),
+                          "ar": ("addr", "burst", "id", "len", "size", "valid", "ready"),
+                          "r": ("data", "id", "last", "resp", "valid", "ready")}
+                def axi_ios(prefix, axi):
+                    ios = {}
+                    for ch, names in fields.items():
+                        ep = getattr(axi, ch)
+                        for f in names:
+                            sig = getattr(ep, f)
+                            ios[("i_" if (ch, f) in to_slave else "o_") + f"{prefix}_{ch}_{f}"] = sig
+                    return ios
+                for k, axi in enumerate(card.hbm.axi):
+                    hbm_ios.update(axi_ios(f"c{k}", axi))
+                self.specials += Instance("hbm_wrap", **hbm_ios)
+
+                # PCIe: the bridge's clock is the domain pcie.
+                pins = {k: Signal(n, name=f"pcie_{k}") for k, n in
+                    (("rxp", 16), ("rxn", 16), ("txp", 16), ("txn", 16), ("refclk_p", 1), ("refclk_n", 1),
+                     ("perst_n", 1))}
+                self.ios |= set(pins.values())
+                aresetn = Signal()
+                link_up = Signal()
+                pcie_ios = dict(i_refclk_p=pins["refclk_p"], i_refclk_n=pins["refclk_n"], i_perst_n=pins["perst_n"],
+                    i_rxp=pins["rxp"], i_rxn=pins["rxn"], o_txp=pins["txp"], o_txn=pins["txn"],
+                    o_aclk=cd_pcie.clk, o_aresetn=aresetn, o_link_up=link_up)
+                pcie_ios.update(axi_ios("s", card.hostmem.axi[0]))
+                self.specials += Instance("pcie_wrap", **pcie_ios)
+                self.comb += cd_pcie.rst.eq(~aresetn)
+
+                # Registers: the bus from a shift register.
+                bus = card.host.bus
+                ins = [bus.adr, bus.dat_w, bus.we, bus.cyc, bus.stb, bus.sel]
+                n = sum(len(x) for x in ins)
+                sr = Signal(n)
+                self.sync += sr.eq(Cat(cfg_in, sr[:-1]))
+                k = 0
+                for x in ins:
+                    self.comb += x.eq(sr[k:k + len(x)])
+                    k += len(x)
+
+                # What comes out: one pin.
+                roce, eth = card.roce, card.eth
+                outs = [bus.dat_r, bus.ack, cattrip, link_up]
+                for name in ("rx_packets", "icrc_errors", "busy_drops", "acks", "naks", "fast_lines", "tx_beats",
+                             "packets", "misses"):
+                    outs.append(getattr(roce, name))
+                outs += eth.rx_frames + eth.rx_dropped + eth.tx_frames + [eth.misses]
+                bits = Cat(*outs)
+                w = (len(bits) + 63)//64
+                part = Signal(w)
+                self.sync += [part[j].eq(reduce(xor, [bits[b] for b in range(64*j, min(64*(j + 1), len(bits)))]))
+                    for j in range(w)]
+                self.sync += obs.eq(reduce(xor, [part[j] for j in range(w)]))
+
+        return _ChipTop()
 
 ETH_TCL = """\
 # Whole chip: the two MACs (cmac_usplus IP) made here, then synthesis, placement, routing.
@@ -296,14 +416,118 @@ report_clock_interaction -file $name/clocks.rpt
 puts "DONE $name"
 """
 
+# The whole chip with the HBM and the PCIe: the MACs as in ETH_TCL, the HBM IP (all 32 AXI ports, in
+# sys), the PCIe DMA IP with its AXI slave bridge (XDMA, else QDMA), their wrappers written from
+# their templates (ipwrap.py: it stops the run before the synthesis if a template lacks the AXI
+# ports), then synthesis, placement, routing. Each stage to progress.txt; the IPs' properties and
+# the values refused to $name/ip_props.txt.
+CHIP_TCL = ETH_TCL.split("read_verilog $name/top.v")[0].replace(
+    "# Whole chip: the two MACs (cmac_usplus IP) made here, then synthesis, placement, routing.",
+    "# Whole chip with HBM and PCIe (see vivado.py, CHIP_TCL).") + """\
+proc stage {name what} {
+  set f [open progress.txt a]; puts $f "$name stage $what [clock format [clock seconds] -gmt 1 -format %Y-%m-%dT%H:%M:%SZ]"; close $f
+  puts "STAGE $what"
+}
+proc props {ip pairs log} {
+  set f [open $log a]
+  foreach {k v} $pairs {
+    if {[catch {set_property CONFIG.$k $v $ip} err]} { puts $f "REFUSED $k=$v: $err" } else { puts $f "SET $k=$v" }
+  }
+  puts $f [report_property -return_string $ip]
+  close $f
+}
+proc template {ip dir name} {
+  generate_target instantiation_template $ip
+  set veo [lindex [glob -nocomplain $dir/ip/[get_property NAME $ip]/*.veo] 0]
+  file copy -force $veo $name/[get_property NAME $ip].veo
+  return $name/[get_property NAME $ip].veo
+}
+stage $name ip-cmac-done
+# HBM: 16 GB, the 32 AXI ports at 250 MHz (the IP takes 225 to 450), no switch (each port its
+# pseudo-channel).
+create_ip -name hbm -vendor xilinx.com -library ip -module_name hbm_0 -dir $name/ip
+set hbm [get_ips hbm_0]
+props $hbm {USER_HBM_DENSITY 16GB USER_HBM_STACK 2 USER_AXI_CLK_FREQ 250 USER_XSDB_INTF_EN FALSE
+  USER_HBM_REF_CLK_0 100 USER_HBM_REF_CLK_1 100 USER_APB_PCLK_0 100 USER_APB_PCLK_1 100
+  USER_SWITCH_ENABLE_00 FALSE USER_SWITCH_ENABLE_01 FALSE} $name/ip_props.txt
+set veo [template $hbm $name $name]
+if {[catch {exec python3 ipwrap.py hbm $veo $name/hbm_wrap.v --channels 32 --log $name/wrap.log} err]} {
+  set f [open $name/FAILED w]; puts $f "hbm template: $err"; close $f
+  stage $name failed-hbm-template
+  exit 1
+}
+stage $name ip-hbm-template
+# PCIe: XDMA with the AXI slave bridge, else QDMA with it.
+set pcie_ok 0
+foreach {kind pairs} {
+  xdma {mode_selection Advanced pl_link_cap_max_link_width X16 pl_link_cap_max_link_speed 8.0_GT/s
+        axi_data_width 512_bit axisten_freq 250 axi_addr_width 64 functional_mode DMA en_axi_slave_if true}
+  qdma {mode_selection Advanced pl_link_cap_max_link_width X16 pl_link_cap_max_link_speed 8.0_GT/s
+        axi_data_width 512_bit axisten_freq 250 dma_intf_sel_qdma AXI_MM en_bridge_slv true}
+} {
+  if {[catch {create_ip -name $kind -vendor xilinx.com -library ip -module_name pcie_$kind -dir $name/ip} err]} {
+    set f [open $name/ip_props.txt a]; puts $f "NO IP $kind: $err"; close $f
+    continue
+  }
+  set pcie [get_ips pcie_$kind]
+  props $pcie $pairs $name/ip_props.txt
+  set veo [template $pcie $name $name]
+  if {![catch {exec python3 ipwrap.py pcie $veo $name/pcie_wrap.v --log $name/wrap.log} err]} {
+    set pcie_ok 1
+    set pcie_ip $pcie
+    catch {get_property CONFIG.pcie_blk_locn $pcie} loc
+    set f [open $name/ip_props.txt a]; puts $f "PCIE IP: $kind $loc"; close $f
+    break
+  }
+  set f [open $name/ip_props.txt a]; puts $f "PCIE $kind template: $err"; close $f
+  catch {remove_files [get_files -of_objects $pcie]}
+}
+if {!$pcie_ok} {
+  set f [open $name/FAILED w]; puts $f "pcie: no configuration with the AXI slave bridge (ip_props.txt)"; close $f
+  stage $name failed-pcie-template
+  exit 1
+}
+stage $name ip-pcie-template
+foreach ip [list $hbm $pcie_ip] { generate_target all $ip; synth_ip $ip }
+stage $name ip-synthesized
+read_verilog [list $name/top.v $name/hbm_wrap.v $name/pcie_wrap.v]
+synth_design -top top -part $part -flatten_hierarchy rebuilt
+stage $name synthesized
+read_xdc $name/clock.xdc
+# A debug hub some IP brings (the HBM's XSDB, if the property above is refused): its clock, the
+# 100 MHz init_clk after its buffer (opt_design stops on a hub without a clock: run gh-47260199983).
+if {[llength [get_debug_cores -quiet dbg_hub]]} {
+  set net [get_nets -quiet init_clk_IBUF_BUFG]
+  if {![llength $net]} { set net [get_nets -quiet -of_objects [get_pins -quiet -hier -filter {NAME =~ hbm_wrap/ip/*APB_0_PCLK}]] }
+  set_property C_CLK_INPUT_FREQ_HZ 100000000 [get_debug_cores dbg_hub]
+  set_property C_ENABLE_CLK_DIVIDER false [get_debug_cores dbg_hub]
+  connect_debug_port dbg_hub/clk [lindex $net 0]
+  set f [open $name/ip_props.txt a]; puts $f "DEBUG HUB clock: $net"; close $f
+}
+report_utilization -file $name/synth_util.rpt
+report_timing_summary -max_paths 5 -file $name/synth_timing.rpt
+opt_design
+place_design
+stage $name placed
+phys_opt_design
+route_design
+phys_opt_design
+stage $name routed
+report_utilization -file $name/util.rpt
+report_timing_summary -max_paths 10 -file $name/timing.rpt
+report_timing -max_paths 1 -nworst 1 -sort_by slack -file $name/worst.rpt
+report_clock_interaction -file $name/clocks.rpt
+puts "DONE $name"
+"""
+
 def write(out, names, board="u55c"):
     from resources import RoCEWideTop, write_verilog
     os.makedirs(out, exist_ok=True)
     for name in names:
         dw, mhz = CONFIGS[name]
         os.makedirs(os.path.join(out, name), exist_ok=True)
-        if is_eth(name):
-            write_verilog(EthTop(dw=dw), os.path.join(out, name, "top.v"))
+        if is_eth(name) or is_chip(name):
+            write_verilog((ChipTop if is_chip(name) else EthTop)(dw=dw), os.path.join(out, name, "top.v"))
             with open(os.path.join(out, name, "clock.xdc"), "w") as f:
                 f.write(f"create_clock -period {1000/mhz:.4f} -name sys_clk [get_ports sys_clk]\n"
                         "create_clock -period 10.000 -name init_clk [get_ports init_clk]\n"
@@ -311,6 +535,8 @@ def write(out, names, board="u55c"):
                         "create_clock -period 6.206 -name gt1_ref [get_ports gt1_refclk_p]\n"
                         # The ports cross with asynchronous FIFOs (Gray pointers, MultiReg): sys
                         # is asynchronous to every other clock (the GTs' clocks are named by the IP).
+                        + ("create_clock -period 10.000 -name pcie_ref [get_ports pcie_refclk_p]\n"
+                           "create_clock -period 4.000 -name hbm_clk [get_ports hbm_clk]\n" if is_chip(name) else "") +
                         "set_clock_groups -asynchronous -group [get_clocks sys_clk] "
                         "-group [get_clocks -filter {NAME != sys_clk}]\n")
                 for i, (site, gts, pin) in enumerate(BOARDS[board]["cmacs"]):
@@ -326,6 +552,11 @@ def write(out, names, board="u55c"):
         f.write(TCL)
     with open(os.path.join(out, "run_eth.tcl"), "w") as f:
         f.write(ETH_TCL)
+    with open(os.path.join(out, "run_chip.tcl"), "w") as f:
+        f.write(CHIP_TCL)
+    # The wrappers of the HBM and PCIe IPs are written on the run's host (run_chip.tcl).
+    import shutil
+    shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ipwrap.py"), os.path.join(out, "ipwrap.py"))
     with open(os.path.join(out, "run.sh"), "w") as f:
         f.write(RUN.replace("{n}", str(len(names))).replace("{names}", " ".join(names)).replace("{part}", BOARDS[board]["part"]))
     with open(os.path.join(out, "board.txt"), "w") as f:
@@ -392,6 +623,8 @@ def parse(out):
             r["gbps"] = round(min(r["fmax_mhz"], mhz)*1e6*dw*8/1e9, 1)
         r.update(parse_util(read("util.rpt") or read("synth_util.rpt")))
         r["worst"] = parse_worst(read("worst.rpt"))
+        if read("FAILED"):
+            r["failed"] = read("FAILED").strip()   # The whole chip: an IP without the ports it needs.
         results[name] = r
     return results
 

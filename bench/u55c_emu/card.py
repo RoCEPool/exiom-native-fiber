@@ -130,7 +130,7 @@ class U55CCard(LiteXModule):
     def __init__(self, mac, ip, node_id=0, dw=128, pdw=64, hbm_bytes=1 << 20, host_bytes=64 << 10,
         qps=8, mrs=4, pt_entries=512, page_bits=12, pmtu=1024, slots=4, pcie_latency=64,
         hbm_latency=16, macs=16, memory="ideal", hbm_channels=32, hbm_model=None, pcie_model=None,
-        pcie_tags=64, hbm_clock="hbm", hbm_mhz=250):
+        pcie_tags=64, hbm_clock="hbm", hbm_mhz=250, crc_impl="table"):
         self.dw          = dw
         self.node_id     = node_id
         self.window_bits = window_bits = log2_int(hbm_bytes//4)
@@ -174,7 +174,7 @@ class U55CCard(LiteXModule):
         self.arbiter = PoolArbiter(self.lpool, ports=2)
         self.roce    = FabricRoCEWide(self.hbm.ports[0], self.arbiter.ports[0], node_id=node_id,
             window_bits=window_bits, mac=mac, ip=ip, dw=dw, qps=qps, mrs=mrs, pt_entries=pt_entries,
-            page_bits=page_bits, pmtu=pmtu, slots=slots)
+            page_bits=page_bits, pmtu=pmtu, slots=slots, crc_impl=crc_impl)
         self.host    = FabricHost(self.roce, self.arbiter.ports[1], wide_mem=self.hbm.ports[1],
             wide_host=self.hostmem.ports[0], node_id=node_id, window_bits=window_bits, dw=dw)
         self.comb += self.host.host.cmd.ready.eq(0) # Word path of the DMA to the host: not used.
