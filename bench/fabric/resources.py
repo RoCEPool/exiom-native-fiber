@@ -52,6 +52,7 @@ from exiom.topology import *
 from exiom.pool     import *
 from exiom.wide     import *
 from exiom.roce_wide import FabricRoCEWide
+from exiom.wide_axi  import WideAXI, _AXIEngine
 
 # Device (for the comparison only) -----------------------------------------------------------------
 
@@ -122,6 +123,38 @@ class RoCEWideTop(LiteXModule):
             self.ios |= set(record.flatten())
         for name in ["rx_packets", "icrc_errors", "busy_drops", "acks", "naks", "fast_lines", "tx_beats", "packets"]:
             self.ios.add(getattr(roce, name))
+
+class WideAXITop(LiteXModule):
+    """The card's adapters of the wide ports to the AXI ports of its hard blocks (exiom/wide_axi.py),
+    their ports and AXI ports as pins. ``hbm``: three wide ports of 128 bytes on four HBM
+    pseudo-channels (AXI3, 256 bits); ``pcie``: one port on the AXI4 bridge of the DMA IP (512
+    bits). ``engine``: one HBM channel alone (what runs in the clock of the HBM, 450 MHz)."""
+    def __init__(self, kind="hbm", dw=128, lines=1 << 27):
+        self.cd_sys = ClockDomain("sys")
+        self.ios = {self.cd_sys.clk, self.cd_sys.rst}
+        if kind == "engine":
+            abits = 25
+            cmd = stream.Endpoint([("adr", abits), ("we", 1), ("data", 8*dw), ("be", dw)])
+            rsp = stream.Endpoint([("data", 8*dw)])
+            from litex.soc.interconnect.axi import AXIInterface
+            axi = AXIInterface(data_width=256, address_width=34, id_width=1, version="axi3")
+            self.engine = _AXIEngine(cmd, rsp, axi, dw, 0, 32, 16, True)
+            ends = [cmd, rsp, axi.aw, axi.w, axi.b, axi.ar, axi.r]
+            self.ios.add(self.engine.wdone)
+        else:
+            self.cd_hbm = ClockDomain("hbm")
+            self.cd_pcie = ClockDomain("pcie")
+            self.ios |= {self.cd_hbm.clk, self.cd_hbm.rst, self.cd_pcie.clk, self.cd_pcie.rst}
+            if kind == "hbm":
+                self.adapter = a = WideAXI(lines, dw=dw, ports=3, channels=4, axi_dw=256, version="axi3", cd="hbm")
+            else:
+                self.adapter = a = WideAXI(1 << 16, dw=dw, ports=1, channels=1, axi_dw=512, version="axi4", cd="pcie",
+                    max_reads=64, max_writes=32, rsp_depth=64, address_width=64, track_writes=True)
+                self.ios.add(a.idle)
+            ends = [x for p in a.ports for x in (p.cmd, p.rsp)]
+            ends += [x for axi in a.axi for x in (axi.aw, axi.w, axi.b, axi.ar, axi.r)]
+        for e in ends:
+            self.ios |= set(e.flatten())
 
 # Synthesis ----------------------------------------------------------------------------------------
 
@@ -267,6 +300,10 @@ def main():
     if args.roce_wide:
         configurations.append((f"ICRC engine, {args.roce_wide}-byte beats", lambda: ICRCTop(dw=args.roce_wide)))
         configurations.append((f"RoCE target, {args.roce_wide}-byte beats, 16 QPs", lambda: RoCEWideTop(dw=args.roce_wide)))
+        if args.roce_wide == 128:
+            configurations.append(("HBM adapter, 3 ports, 4 channels", lambda: WideAXITop("hbm")))
+            configurations.append(("HBM channel (450 MHz)", lambda: WideAXITop("engine")))
+            configurations.append(("PCIe adapter (AXI4 bridge)", lambda: WideAXITop("pcie")))
     else:
         for ports in [int(p) for p in args.ports.split(",")]:
             for link_width in [int(w) for w in args.link_width.split(",")]:
