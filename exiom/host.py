@@ -67,6 +67,7 @@ COUNTERS = ["rx_packets", "ignored", "icrc_errors", "busy_drops", "qp_drops", "d
     "writes", "reads", "acks", "naks", "cnps"]
 REG_DMA_HOST_LO, REG_DMA_HOST_HI, REG_DMA_GADR_LO, REG_DMA_GADR_HI = 0x60, 0x61, 0x62, 0x63
 REG_DMA_WORDS, REG_DMA_DIR, REG_DMA_START, REG_DMA_STATUS, REG_DMA_DONE = 0x64, 0x65, 0x66, 0x67, 0x68
+REG_DMA_QUEUE, REG_DMA_QDONE, REG_DMA_QINFO = 0x69, 0x6a, 0x6b
 
 DMA_TO_FABRIC = 0
 DMA_TO_HOST   = 1
@@ -178,9 +179,19 @@ class FabricHost(LiteXModule):
     in flight while the lines read before are written (``dma_lines`` lines at most: more than the
     cycles of a PCIe read, for one line per cycle from the host). Other transfers go a word at a
     time.
+
+    Queue of wide transfers (``REG_DMA_QUEUE``: the transfer of the DMA registers queued,
+    ``dma_queue`` at most; ``REG_DMA_QDONE``: transfers of the queue done, in order;
+    ``REG_DMA_QINFO``: free places (bits 0-7), transfers refused (bits 8-15: not whole lines of
+    this node, or the queue full)): the reads of a transfer go while the lines of the ones before
+    are written, so the latency of the PCIe is paid once for transfers that follow each other (one
+    direction at a time: a transfer the other way waits for the ones before). A transfer is done
+    when its last line is written, and acknowledged where the host side says so (``idle`` of
+    ``wide_host``: the AXI bridge of the PCIe; the host reads its memory after). ``REG_DMA_START``
+    of a wide transfer goes through the queue too.
     """
     def __init__(self, roce, pool_port, wide_mem=None, wide_host=None, node_id=0, window_bits=None, dw=64,
-        dma_lines=256):
+        dma_lines=256, dma_queue=8):
         self.bus  = bus  = wishbone.Interface(data_width=32, adr_width=16)
         self.host = Record([])
         self.host.cmd = hcmd = stream.Endpoint(host_cmd_layout())
@@ -298,7 +309,7 @@ class FabricHost(LiteXModule):
                 NextValue(left, dma_words),
                 NextValue(dma_done, 0),
                 NextValue(dma_status, FABRIC_OK),
-                If(wide, NextState("WIDE")).Else(NextState("NEXT")) if wide_mem is not None else NextState("NEXT")
+                If(wide, NextState("WIDE-PUSH")).Else(NextState("NEXT")) if wide_mem is not None else NextState("NEXT")
             )
         )
         fsm.act("NEXT",
@@ -369,63 +380,136 @@ class FabricHost(LiteXModule):
             NextState("NEXT")
         )
 
-        # Wide DMA: lines read from one side (as many in flight as the buffer holds) and written to
-        # the other as they come.
+        # Wide DMA: a queue of transfers; lines read from one side (as many in flight as the buffer
+        # holds) and written to the other as they come.
         # -------------------------------------------------------------------------------------
         if wide_mem is not None:
             depth = dma_lines
             buf = stream.SyncFIFO([("data", 8*dw)], depth, buffered=False)
             self.submodules += buf
-            issued   = Signal(32)   # Lines read.
-            written  = Signal(32)   # Lines written.
-            inflight = Signal(max=depth + 1)
-            total    = Signal(32)
-            self.comb += total.eq(left[lwb:])
-            to_fab   = Signal()
-            self.comb += to_fab.eq(dma_dir == DMA_TO_FABRIC)
-            line_mem  = Signal(32)
-            line_host = Signal(32)
+            hb, mb, nb = 64 - lwb, window_bits - lwb, 32 - lwb
+            desc = stream.SyncFIFO([("host", hb), ("mem", mb), ("lines", nb), ("dir", 1)], dma_queue, buffered=False)
+            wq   = stream.SyncFIFO([("dst", hb), ("lines", nb), ("dir", 1)], dma_queue, buffered=False)
+            self.submodules += desc, wq
+
+            # Pushes: a wide REG_DMA_START (the FSM) first, then REG_DMA_QUEUE.
+            lpush    = Signal()
+            qpush    = Signal()
+            push     = Signal()
+            pushed   = Signal(32)
+            qdone    = Signal(32)
+            q_errors = Signal(8)
+            ticket   = Signal(32)
             self.comb += [
-                line_mem.eq(gadr[lwb:window_bits]),
-                line_host.eq(hadr[lwb:]),
+                lpush.eq(fsm.ongoing("WIDE-PUSH")),
+                qpush.eq(wr & (adr == REG_DMA_QUEUE)),
+                push.eq(lpush | (qpush & wide)),
+                desc.sink.valid.eq(push),
+                desc.sink.host.eq(dma_host[lwb:]),
+                desc.sink.mem.eq(dma_gadr[lwb:window_bits]),
+                desc.sink.lines.eq(dma_words[lwb:]),
+                desc.sink.dir.eq(dma_dir),
+            ]
+            self.sync += [
+                If(push & desc.sink.ready, pushed.eq(pushed + 1)),
+                If(qpush & (~wide | ~desc.sink.ready | lpush), q_errors.eq(q_errors + 1)),
+            ]
+            # Reads of the queue (after the other registers' reads: these win).
+            free = Signal(8)
+            self.comb += free.eq(dma_queue - desc.level)
+            self.sync += If(rd & (adr == REG_DMA_QDONE), bus.dat_r.eq(qdone)).Elif(rd & (adr == REG_DMA_QINFO),
+                bus.dat_r.eq(Cat(free, q_errors)))
+
+            # Reader: the lines of one transfer after the other.
+            inflight = Signal(max=depth + 1)
+            r_act    = Signal()
+            r_src    = Signal(hb)
+            r_left   = Signal(nb)
+            r_dir    = Signal()   # Of the transfers in flight (all one way).
+            d        = desc.source
+            quiet    = Signal()
+            take     = Signal()
+            self.comb += [
+                quiet.eq((inflight == 0) & ~buf.source.valid & ~wq.source.valid),
+                take.eq(~r_act & d.valid & wq.sink.ready & ((d.dir == r_dir) | quiet)),
+                d.ready.eq(take),
+                wq.sink.valid.eq(take),
+                wq.sink.dst.eq(Mux(d.dir == DMA_TO_FABRIC, d.mem, d.host)),
+                wq.sink.lines.eq(d.lines),
+                wq.sink.dir.eq(d.dir),
             ]
             can_read = Signal()
             rd_now   = Signal()
+            self.comb += can_read.eq(r_act & (buf.level + inflight + 1 < depth))
+            self.sync += [
+                If(take,
+                    r_act.eq(1),
+                    r_src.eq(Mux(d.dir == DMA_TO_FABRIC, d.host, d.mem)),
+                    r_left.eq(d.lines),
+                    r_dir.eq(d.dir),
+                ).Elif(rd_now,
+                    r_src.eq(r_src + 1),
+                    r_left.eq(r_left - 1),
+                    If(r_left == 1, r_act.eq(0))
+                ),
+                inflight.eq(inflight + rd_now - buf.sink.valid),
+            ]
+
+            # Writer: the lines of the transfer at the head of ``wq``.
+            w     = wq.source
+            w_cnt = Signal(nb)
+            w_dst = Signal(hb)
+            wrote = Signal()
+            w_go  = Signal()
             self.comb += [
-                can_read.eq(fsm.ongoing("WIDE") & (issued < total) & (buf.level + inflight + 1 < depth)),
+                w_dst.eq(w.dst + w_cnt),
+                w_go.eq(w.valid & (w_cnt != w.lines) & buf.source.valid),
             ]
             # Reads: host (to the fabric) or DRAM (to the host); writes: the other one.
             self.comb += [
-                If(to_fab,
+                If(r_dir == DMA_TO_FABRIC,
                     wide_host.cmd.valid.eq(can_read), wide_host.cmd.we.eq(0),
-                    wide_host.cmd.adr.eq(line_host + issued),
+                    wide_host.cmd.adr.eq(r_src),
                     rd_now.eq(can_read & wide_host.cmd.ready),
                     buf.sink.valid.eq(wide_host.rsp.valid), buf.sink.data.eq(wide_host.rsp.data),
-                    wide_mem.cmd.valid.eq(buf.source.valid), wide_mem.cmd.we.eq(1),
-                    wide_mem.cmd.adr.eq(line_mem + written), wide_mem.cmd.data.eq(buf.source.data),
+                    wide_mem.cmd.valid.eq(w_go), wide_mem.cmd.we.eq(1),
+                    wide_mem.cmd.adr.eq(w_dst), wide_mem.cmd.data.eq(buf.source.data),
                     wide_mem.cmd.be.eq((1 << dw) - 1),
-                    buf.source.ready.eq(wide_mem.cmd.ready),
+                    wrote.eq(w_go & wide_mem.cmd.ready),
                 ).Else(
                     wide_mem.cmd.valid.eq(can_read), wide_mem.cmd.we.eq(0),
-                    wide_mem.cmd.adr.eq(line_mem + issued),
+                    wide_mem.cmd.adr.eq(r_src),
                     rd_now.eq(can_read & wide_mem.cmd.ready),
                     buf.sink.valid.eq(wide_mem.rsp.valid), buf.sink.data.eq(wide_mem.rsp.data),
-                    wide_host.cmd.valid.eq(buf.source.valid), wide_host.cmd.we.eq(1),
-                    wide_host.cmd.adr.eq(line_host + written), wide_host.cmd.data.eq(buf.source.data),
+                    wide_host.cmd.valid.eq(w_go), wide_host.cmd.we.eq(1),
+                    wide_host.cmd.adr.eq(w_dst), wide_host.cmd.data.eq(buf.source.data),
                     wide_host.cmd.be.eq((1 << dw) - 1),
-                    buf.source.ready.eq(wide_host.cmd.ready),
+                    wrote.eq(w_go & wide_host.cmd.ready),
                 ),
+                buf.source.ready.eq(wrote),
                 wide_host.rsp.ready.eq(1),
                 wide_mem.rsp.ready.eq(1),
             ]
-            wrote = Signal()
-            self.comb += wrote.eq(buf.source.valid & buf.source.ready)
-            self.sync += [
-                inflight.eq(inflight + rd_now - buf.sink.valid),
-                If(rd_now, issued.eq(issued + 1)),
-                If(wrote, written.eq(written + 1), dma_done.eq(dma_done + lw)),
-                If(fsm.ongoing("IDLE"), issued.eq(0), written.eq(0)),
+            # Done: the last line written, and acknowledged where the host side says so.
+            host_idle = getattr(wide_host, "idle", None)
+            if host_idle is None:
+                host_idle = 1
+            finish = Signal()
+            self.comb += [
+                finish.eq(w.valid & (w_cnt == w.lines) & ((w.dir == DMA_TO_FABRIC) | host_idle)),
+                w.ready.eq(finish),
             ]
+            self.sync += [
+                If(finish, w_cnt.eq(0), qdone.eq(qdone + 1)).Elif(wrote, w_cnt.eq(w_cnt + 1)),
+            ]
+
+            # REG_DMA_START of a wide transfer: queued, then done with its turn.
+            fsm.act("WIDE-PUSH",
+                If(desc.sink.ready, NextValue(ticket, pushed + 1), NextState("WIDE"))
+            )
             fsm.act("WIDE",
-                If(written == total, NextState("IDLE"))
+                If(qdone == ticket,
+                    NextValue(dma_done, left),
+                    NextState("IDLE")
+                )
             )
