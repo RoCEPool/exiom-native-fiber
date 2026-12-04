@@ -12,10 +12,16 @@ domains ``eth0`` and ``eth1``, as the CMACs give them) in front of the wide RoCE
 (``FabricRoCEWide``, 128-byte beats in ``sys``), the registers and the DMA of the host
 (``FabricHost``). What stands in for the card's hard blocks:
 
-- The HBM: ``WideMemory`` (lines of ``dw`` bytes, three ports: target, DMA, word path), smaller
-  than the card's 16 GB (``hbm_bytes``).
-- The PCIe and the host memory: ``WideMemory`` behind a latency (``host_bytes``: the bounce
-  buffer of the driver).
+- The HBM (lines of ``dw`` bytes, three ports: target, DMA, word path), smaller than the card's
+  16 GB (``hbm_bytes``). ``memory="ideal"``: ``WideMemory`` (a command a cycle per port, a fixed
+  latency). ``memory="real"``: the card's adapter (``WideAXI``: the ports striped over
+  ``hbm_channels`` AXI3 pseudo-channels in the domain ``hbm``) and ``HBMModel`` behind it.
+- The PCIe and the host memory (``host_bytes``: the bounce buffer of the driver). ``ideal``:
+  ``WideMemory`` behind a latency. ``real``: ``WideAXI`` on the AXI4 slave bridge of the DMA IP
+  (domain ``pcie``) and ``PCIeModel`` behind it.
+
+``hbm_view``/``host_view``: the lines of each (``get``/``set``, generators), whichever the model;
+``generators()``/``clocks()``: what the simulation runs besides the card's own domains.
 - The fabric between memory servers: none. ``LocalPool`` serves the word path of the target and
   of the DMA (packets not aligned on a line) from the HBM of this card; addresses of other nodes
   answer ``FABRIC_NODE``.
@@ -30,9 +36,12 @@ from litex.soc.interconnect import stream
 from exiom.fabric    import FABRIC_OK, FABRIC_NODE
 from exiom.pool      import POOL_READ, POOL_WRITE, pool_request_layout, pool_result_layout, pool_address
 from exiom.wide      import WideMemory
+from exiom.wide_axi  import WideAXI
 from exiom.roce_wide import FabricRoCEWide
 from exiom.host      import FabricHost, PoolArbiter
 from exiom.eth_ports import EthPorts
+
+from bench.u55c_emu.models import HBMModel, PCIeModel, StoreView, MemoryView
 
 # Local Pool ---------------------------------------------------------------------------------------
 
@@ -110,16 +119,37 @@ class U55CCard(LiteXModule):
     word``, word ``i`` of line ``i // (dw // 4)``."""
     def __init__(self, mac, ip, node_id=0, dw=128, pdw=64, hbm_bytes=1 << 20, host_bytes=64 << 10,
         qps=8, mrs=4, pt_entries=512, page_bits=12, pmtu=1024, slots=4, pcie_latency=64,
-        hbm_latency=16, macs=16):
+        hbm_latency=16, macs=16, memory="ideal", hbm_channels=4, hbm_model=None, pcie_model=None,
+        pcie_tags=64):
         self.dw          = dw
         self.node_id     = node_id
         self.window_bits = window_bits = log2_int(hbm_bytes//4)
         self.page_bytes  = 1 << page_bits
         self.pmtu        = pmtu
         self.pt_entries  = pt_entries
+        self.host_bytes  = host_bytes
 
-        self.hbm     = WideMemory(hbm_bytes//dw, dw=dw, ports=3, latency=hbm_latency)
-        self.hostmem = WideMemory(host_bytes//dw, dw=dw, ports=1, latency=pcie_latency)
+        self.memory      = memory
+        if memory == "ideal":
+            self.hbm      = WideMemory(hbm_bytes//dw, dw=dw, ports=3, latency=hbm_latency)
+            self.hostmem  = WideMemory(host_bytes//dw, dw=dw, ports=1, latency=pcie_latency)
+            self.hbm_view  = MemoryView(self.hbm.mem)
+            self.host_view = MemoryView(self.hostmem.mem)
+        elif memory == "real":
+            self.hbm      = WideAXI(hbm_bytes//dw, dw=dw, ports=3, channels=hbm_channels, axi_dw=256,
+                version="axi3", cd="hbm", hazards=True)
+            self.hostmem  = WideAXI(host_bytes//dw, dw=dw, ports=1, channels=1, axi_dw=512, version="axi4",
+                cd="pcie", hazards=True, max_reads=pcie_tags, max_writes=32, rsp_depth=64, address_width=64,
+                track_writes=True)
+            self.hostmem.ports[0].idle = self.hostmem.idle   # The DMA's transfers end acknowledged.
+            self.hbm_store, self.host_store = {}, {}
+            self.hbm_view  = StoreView(self.hbm_store)
+            self.host_view = StoreView(self.host_store)
+            self.hbm_model  = HBMModel(self.hbm.axi, self.hbm_store, line_bytes=dw, **(hbm_model or {}))
+            self.pcie_model = PCIeModel(self.hostmem.axi[0], self.host_store, line_bytes=dw,
+                **dict(dict(tags=pcie_tags), **(pcie_model or {})))
+        else:
+            raise ValueError(memory)
         self.lpool   = LocalPool(self.hbm.ports[2], node_id, window_bits, dw)
         self.arbiter = PoolArbiter(self.lpool, ports=2)
         self.roce    = FabricRoCEWide(self.hbm.ports[0], self.arbiter.ports[0], node_id=node_id,
@@ -133,6 +163,19 @@ class U55CCard(LiteXModule):
             self.eth.source.connect(self.roce.sink),
             self.roce.source.connect(self.eth.sink),
         ]
+
+    def generators(self):
+        """Generators of the models, by clock domain (none for the ideal models)."""
+        if self.memory == "real":
+            return {"hbm": [self.hbm_model.generator()], "pcie": [self.pcie_model.generator()]}
+        return {}
+
+    def clocks(self, sys_period):
+        """Periods of the models' clocks for a ``sys`` period (HBM 450 MHz, PCIe 250 MHz, sys
+        195.3125 MHz)."""
+        if self.memory == "real":
+            return {"hbm": max(2, round(sys_period*195.3125/450)), "pcie": max(2, round(sys_period*195.3125/250))}
+        return {}
 
     def frame(self, index):
         """Global word address of HBM page ``index``."""
