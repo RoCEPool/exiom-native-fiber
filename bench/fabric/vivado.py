@@ -127,7 +127,10 @@ def add_macs(self, eth, init_clk, rst):
         # Registers between the ports and the MAC both ways (the MAC's AXI4-Stream
         # side has logic of its own on them).
         r_valid, r_data, r_last, r_keep = Signal(), Signal(512), Signal(), Signal(64)
-        t_buf = ClockDomainsRenamer(f"eth{i}")(stream.Buffer([("data", 512), ("keep", 64)]))
+        # Both ways registered: the MAC's tready reaches no logic of the port (it went through the
+        # port's FIFO to a block RAM address in 4 levels: -0.84 ns at 322 MHz, run gh-47305551613).
+        t_buf = ClockDomainsRenamer(f"eth{i}")(stream.Buffer([("data", 512), ("keep", 64)], pipe_valid=True,
+            pipe_ready=True))
         self.add_module(name=f"tx_mac{i}", module=t_buf)
         eth_sync = getattr(self.sync, f"eth{i}")
         eth_sync += [rx.valid.eq(r_valid), rx.data.eq(r_data), rx.last.eq(r_last)]
