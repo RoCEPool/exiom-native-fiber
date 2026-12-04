@@ -242,12 +242,18 @@ class WideAXI(LiteXModule):
         cl = [("adr", cbits), ("we", 1), ("data", 8*dw), ("be", dw)]
         cfifos, rfifos, engines = [], [], []
         for k in range(channels):
-            cf = ClockDomainsRenamer({"write": "sys", "read": cd})(stream.AsyncFIFO(cl, cmd_depth, buffered=True))
-            rf = ClockDomainsRenamer({"write": cd, "read": "sys"})(stream.AsyncFIFO([("data", 8*dw)], rsp_depth, buffered=True))
+            if cd == "sys":
+                # The AXI ports in sys (the HBM's AXI clocks can be any up to 450 MHz): no crossing.
+                cf = stream.SyncFIFO(cl, cmd_depth, buffered=True)
+                rf = stream.SyncFIFO([("data", 8*dw)], rsp_depth, buffered=True)
+            else:
+                cf = ClockDomainsRenamer({"write": "sys", "read": cd})(stream.AsyncFIFO(cl, cmd_depth, buffered=True))
+                rf = ClockDomainsRenamer({"write": cd, "read": "sys"})(stream.AsyncFIFO([("data", 8*dw)], rsp_depth, buffered=True))
             axi = AXIInterface(data_width=axi_dw, address_width=address_width, id_width=1, version=version,
                 clock_domain=cd)
-            eng = ClockDomainsRenamer(cd)(_AXIEngine(cf.source, rf.sink, axi, dw, base + k*stride,
-                max_reads, max_writes, hazards))
+            eng = _AXIEngine(cf.source, rf.sink, axi, dw, base + k*stride, max_reads, max_writes, hazards)
+            if cd != "sys":
+                eng = ClockDomainsRenamer(cd)(eng)
             self.submodules += cf, rf, eng
             cfifos.append(cf)
             rfifos.append(rf)

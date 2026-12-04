@@ -95,7 +95,10 @@ class TestWideAXI(unittest.TestCase):
             for _ in range(2000):
                 yield
         gens.append(stop())
-        run_simulation(dut, {"sys": gens, domain: [model.generator()]}, clocks={"sys": 33, domain: period})
+        if domain == "sys":   # The AXI ports in sys: the model too.
+            run_simulation(dut, {"sys": gens + [model.generator()]}, clocks={"sys": 33})
+        else:
+            run_simulation(dut, {"sys": gens, domain: [model.generator()]}, clocks={"sys": 33, domain: period})
         self.assertEqual(errors, [])
         for i in range(len(ports_lines)):
             self.assertEqual(expects[i], [])
@@ -111,6 +114,17 @@ class TestWideAXI(unittest.TestCase):
             n=300, slow_port=2)
         self.assertGreater(stats["turnarounds"], 0)
         self.assertGreater(stats["refreshes"], 0)
+
+    def test_hbm_sys_32(self):
+        """All 32 pseudo-channels, the AXI ports in sys (no crossing)."""
+        store = {}
+        dut = WideAXI(4096, dw=DW, ports=3, channels=32, axi_dw=256, version="axi3", cd="sys", stride=1 << 29,
+            cmd_depth=4, rsp_depth=8, max_reads=8, max_writes=8)
+        model = HBMModel(dut.axi, store, line_bytes=DW, rd_latency=24, b_latency=10, refresh_interval=300,
+            refresh_cycles=30, turnaround=4, row_miss=3, base_mask=(1 << 29) - 1)
+        self.run_case(dut, model, "sys", None, [list(range(0, 70)), list(range(1000, 1010)), [3000, 3033]],
+            n=300, slow_port=2)
+        self.assertGreater(model.stats["reads"], 0)
 
     def test_pcie(self):
         store = {}
