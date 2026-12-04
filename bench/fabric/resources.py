@@ -135,12 +135,13 @@ class WideAXITop(LiteXModule):
         self.ios = {self.cd_sys.clk, self.cd_sys.rst}
         if kind == "engine":
             abits = 25
-            cmd = stream.Endpoint([("adr", abits), ("we", 1), ("data", 8*dw), ("be", dw)])
-            rsp = stream.Endpoint([("data", 8*dw)])
+            cmd  = stream.Endpoint([("adr", abits), ("we", 1)])
+            wdat = stream.Endpoint([("data", 8*dw), ("be", dw)])
+            rsp  = stream.Endpoint([("data", 8*dw)])
             from litex.soc.interconnect.axi import AXIInterface
             axi = AXIInterface(data_width=256, address_width=34, id_width=1, version="axi3")
-            self.engine = _AXIEngine(cmd, rsp, axi, dw, 0, 32, 16, True)
-            ends = [cmd, rsp, axi.aw, axi.w, axi.b, axi.ar, axi.r]
+            self.engine = _AXIEngine(cmd, wdat, rsp, axi, dw, 0, 32, 16, True)
+            ends = [cmd, wdat, rsp, axi.aw, axi.w, axi.b, axi.ar, axi.r]
             self.ios.add(self.engine.wdone)
         else:
             self.cd_hbm = ClockDomain("hbm")
@@ -150,7 +151,7 @@ class WideAXITop(LiteXModule):
                 self.adapter = a = WideAXI(lines, dw=dw, ports=3, channels=4, axi_dw=256, version="axi3", cd="hbm")
             elif kind == "hbm32":
                 self.adapter = a = WideAXI(lines, dw=dw, ports=3, channels=32, axi_dw=256, version="axi3", cd="sys",
-                    stride=1 << 29, cmd_depth=4, rsp_depth=8, max_reads=8, max_writes=8)
+                    stride=1 << 29, cmd_depth=4, rsp_depth=4, max_reads=4, max_writes=8, wdat_depth=2)
             else:
                 self.adapter = a = WideAXI(1 << 16, dw=dw, ports=1, channels=1, axi_dw=512, version="axi4", cd="pcie",
                     max_reads=64, max_writes=32, rsp_depth=64, address_width=64, track_writes=True)

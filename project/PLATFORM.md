@@ -134,8 +134,8 @@ Results of 2026-12-04 (no data errors, no DMA errors in any case):
 | WRITE, 1% out | 195.2 | 193.8 | miss served in 3.7 us (DMA 1.5 us) |
 | READ, 1% out | 195.2 | 195.2 | |
 | WRITE, 10% out | 187.8 | 175.3 | miss served in 3.7 us (2.1 us without the DMA) |
-| READ, 10% out | 191.7 | 188.7 | |
-| Mixed, 10% out | | 183.8 | |
+| READ, 10% out | 191.7 | 188.1 | |
+| Mixed, 10% out | | 187.1 | |
 | WRITE, 10% out, PCIe read 2 us | | 174.5 | miss served in 4.8 us |
 | WRITE, 10% out, no DMA (page table alone) | 187.8 | 187.8 | the HBM model alone costs nothing |
 

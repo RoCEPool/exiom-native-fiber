@@ -146,8 +146,8 @@ class U55CCard(LiteXModule):
             sys_axi = hbm_clock == "sys"
             self.hbm      = WideAXI(hbm_bytes//dw, dw=dw, ports=3, channels=hbm_channels, axi_dw=256,
                 version="axi3", cd=hbm_clock, hazards=True, stride=1 << 29,
-                cmd_depth=4 if sys_axi else 16, rsp_depth=8 if sys_axi else 32, max_reads=8 if sys_axi else 32,
-                max_writes=8 if sys_axi else 16)
+                cmd_depth=4 if sys_axi else 16, rsp_depth=4 if sys_axi else 32, max_reads=4 if sys_axi else 32,
+                max_writes=8 if sys_axi else 16, wdat_depth=2 if sys_axi else 4)
             self.hostmem  = WideAXI(host_bytes//dw, dw=dw, ports=1, channels=1, axi_dw=512, version="axi4",
                 cd="pcie", hazards=True, max_reads=pcie_tags, max_writes=32, rsp_depth=64, address_width=64,
                 track_writes=True)

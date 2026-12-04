@@ -490,7 +490,12 @@ status as `FabricRoCE`, so the host channel and the memory tier software drive e
   answered in order per port, a read held while a write of its line is not acknowledged (AXI
   does not order them), the end of a transfer to the host once its writes are acknowledged.
   Tested against models of both blocks (`test_wide_axi.py`, with a check that the test sees the
-  read-after-write hazard without the table); bandwidth in `PLATFORM.md`.
+  read-after-write hazard without the table); bandwidth in `PLATFORM.md`. Per channel only the
+  line and direction of a command cross to the channel; the data of a write goes in a FIFO of
+  its own, its beats sent once its address has gone. Yosys (CI) on the first version: a channel's
+  compare of a read with the writes in flight was its longest path (9 levels; 11 on the PCIe
+  bridge with 32 writes in flight): two register stages now (6 and 9), and 32 channels with a
+  line-wide command FIFO each took 214k LUTs as memory, hence the narrower FIFOs.
 
 Measured in simulation (`test_fabric_roce_wide.py`, `test_fabric_host_wide.py`), bytes per cycle:
 
