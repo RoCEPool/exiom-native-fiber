@@ -15,8 +15,10 @@ domains ``eth0`` and ``eth1``, as the CMACs give them) in front of the wide RoCE
 - The HBM (lines of ``dw`` bytes, three ports: target, DMA, word path), smaller than the card's
   16 GB (``hbm_bytes``). ``memory="ideal"``: ``WideMemory`` (a command a cycle per port, a fixed
   latency). ``memory="real"``: the card's adapter (``WideAXI``: the ports striped over
-  ``hbm_channels`` AXI3 pseudo-channels: all 32 for the 16 GB, their AXI ports in ``sys``, or in
-  their own clock ``hbm`` at 450 MHz with ``hbm_clock="hbm"``) and ``HBMModel`` behind it.
+  ``hbm_channels`` AXI3 pseudo-channels: all 32 for the 16 GB, their AXI ports in their own
+  clock ``hbm`` at ``hbm_mhz`` (the HBM IP takes 225 to 450 MHz; 250 by default), a crossing per
+  channel; ``hbm_clock="sys"``: in sys, no crossing, for comparison only (the IP refuses 195 MHz))
+  and ``HBMModel`` behind it.
 - The PCIe and the host memory (``host_bytes``: the bounce buffer of the driver). ``ideal``:
   ``WideMemory`` behind a latency. ``real``: ``WideAXI`` on the AXI4 slave bridge of the DMA IP
   (domain ``pcie``) and ``PCIeModel`` behind it.
@@ -45,7 +47,11 @@ from exiom.eth_ports import EthPorts
 from bench.u55c_emu.models import HBMModel, PCIeModel, StoreView, MemoryView
 
 # The HBM model's times (models.HBMModel, in cycles of 450 MHz) in cycles of sys (195.3125 MHz).
-HBM_SYS_TIMES = dict(rd_latency=24, b_latency=10, refresh_interval=762, refresh_cycles=51, turnaround=4, row_miss=3)
+HBM_TIMES_450 = dict(rd_latency=56, b_latency=24, refresh_interval=1755, refresh_cycles=117, turnaround=8, row_miss=6)
+
+def hbm_times(mhz):
+    """The HBM model's times (``HBM_TIMES_450``: cycles of 450 MHz) in cycles of ``mhz``."""
+    return {k: max(1, round(v*mhz/450)) for k, v in HBM_TIMES_450.items()}
 
 # Local Pool ---------------------------------------------------------------------------------------
 
@@ -124,7 +130,7 @@ class U55CCard(LiteXModule):
     def __init__(self, mac, ip, node_id=0, dw=128, pdw=64, hbm_bytes=1 << 20, host_bytes=64 << 10,
         qps=8, mrs=4, pt_entries=512, page_bits=12, pmtu=1024, slots=4, pcie_latency=64,
         hbm_latency=16, macs=16, memory="ideal", hbm_channels=32, hbm_model=None, pcie_model=None,
-        pcie_tags=64, hbm_clock="sys"):
+        pcie_tags=64, hbm_clock="hbm", hbm_mhz=250):
         self.dw          = dw
         self.node_id     = node_id
         self.window_bits = window_bits = log2_int(hbm_bytes//4)
@@ -140,14 +146,15 @@ class U55CCard(LiteXModule):
             self.hbm_view  = MemoryView(self.hbm.mem)
             self.host_view = MemoryView(self.hostmem.mem)
         elif memory == "real":
-            # HBM: ``hbm_clock`` "hbm" (450 MHz, a crossing per channel) or "sys" (the AXI ports
-            # in the target's clock: no crossing, 6.25 GB/s per pseudo-channel).
+            # HBM: the AXI ports in ``hbm`` (``hbm_mhz``, a crossing per channel) or, for
+            # comparison, in sys. With many channels each carries little: shallow FIFOs.
             self.hbm_clock = hbm_clock
-            sys_axi = hbm_clock == "sys"
+            self.hbm_mhz   = 195.3125 if hbm_clock == "sys" else hbm_mhz
+            few = hbm_channels <= 8
             self.hbm      = WideAXI(hbm_bytes//dw, dw=dw, ports=3, channels=hbm_channels, axi_dw=256,
                 version="axi3", cd=hbm_clock, hazards=True, stride=1 << 29,
-                cmd_depth=4 if sys_axi else 16, rsp_depth=4 if sys_axi else 32, max_reads=4 if sys_axi else 32,
-                max_writes=8 if sys_axi else 16, wdat_depth=2 if sys_axi else 4)
+                cmd_depth=16 if few else 4, rsp_depth=32 if few else 4, max_reads=32 if few else 4,
+                max_writes=16 if few else 8, wdat_depth=4 if few else (2 if hbm_clock == "sys" else 4))
             self.hostmem  = WideAXI(host_bytes//dw, dw=dw, ports=1, channels=1, axi_dw=512, version="axi4",
                 cd="pcie", hazards=True, max_reads=pcie_tags, max_writes=32, rsp_depth=64, address_width=64,
                 track_writes=True)
@@ -155,8 +162,8 @@ class U55CCard(LiteXModule):
             self.hbm_store, self.host_store = {}, {}
             self.hbm_view  = StoreView(self.hbm_store)
             self.host_view = StoreView(self.host_store)
-            # The model's times in cycles of its clock (450 MHz, or sys at 195.3125 MHz).
-            times = HBM_SYS_TIMES if sys_axi else {}
+            # The model's times in cycles of its clock.
+            times = hbm_times(self.hbm_mhz)
             self.hbm_model  = HBMModel(self.hbm.axi, self.hbm_store, line_bytes=dw, base_mask=(1 << 29) - 1,
                 **dict(times, **(hbm_model or {})))
             self.pcie_model = PCIeModel(self.hostmem.axi[0], self.host_store, line_bytes=dw,
@@ -185,10 +192,10 @@ class U55CCard(LiteXModule):
         return {}
 
     def clocks(self, sys_period):
-        """Periods of the models' clocks for a ``sys`` period (HBM 450 MHz, PCIe 250 MHz, sys
+        """Periods of the models' clocks for a ``sys`` period (HBM ``hbm_mhz``, PCIe 250 MHz, sys
         195.3125 MHz)."""
         if self.memory == "real":
-            return {"hbm": max(2, round(sys_period*195.3125/450)), "pcie": max(2, round(sys_period*195.3125/250))}
+            return {"hbm": max(2, round(sys_period*195.3125/self.hbm_mhz)), "pcie": max(2, round(sys_period*195.3125/250))}
         return {}
 
     def frame(self, index):
