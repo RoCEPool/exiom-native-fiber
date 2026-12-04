@@ -247,8 +247,8 @@ class EthTop:
 class ChipTop:
     """The whole chip as the card has it (bench/u55c_emu/card.py, ``memory="real"``): the two 100G
     MACs and the ports, the wide RoCE target, the host's registers and DMA (``FabricHost``, with
-    its queue), the word path; the HBM on all 32 pseudo-channels (``WideAXI``, AXI3 in sys) of
-    the HBM IP (``hbm_wrap``) and the host memory through the AXI slave bridge of the PCIe DMA IP
+    its queue), the word path; the HBM on all 32 pseudo-channels (``WideAXI``, AXI3 in the clock
+    ``hbm``, 250 MHz from the pin hbm_clk: the IP takes 225 to 450) of the HBM IP (``hbm_wrap``) and the host memory through the AXI slave bridge of the PCIe DMA IP
     (``pcie_wrap``, AXI4 512 bits in its clock ``pcie``, 250 MHz). The wrappers are written on the
     run's host from the IPs' templates (``ipwrap.py``). The registers are written through their
     bus from a shift register fed by one pin; what comes out (bus answers, counters, the HBM's
@@ -269,21 +269,24 @@ class ChipTop:
                 self.cd_eth0 = ClockDomain("eth0")
                 self.cd_eth1 = ClockDomain("eth1")
                 self.cd_pcie = cd_pcie = ClockDomain("pcie")
+                self.cd_hbm  = cd_hbm  = ClockDomain("hbm")
+                hbm_clk  = Signal(name="hbm_clk")
                 sys_clk  = Signal(name="sys_clk")
                 rst      = Signal(name="rst")
                 init_clk = Signal(name="init_clk")
                 cfg_in   = Signal(name="cfg_in")
                 obs      = Signal(name="obs")
                 self.comb += [cd_sys.clk.eq(sys_clk), cd_sys.rst.eq(rst)]
-                self.ios = {sys_clk, rst, init_clk, cfg_in, obs}
+                self.ios = {sys_clk, rst, init_clk, cfg_in, obs, hbm_clk}
+                self.comb += [cd_hbm.clk.eq(hbm_clk), cd_hbm.rst.eq(rst)]
 
                 self.card = card = U55CCard(mac=0x020000e71000, ip=0x0a000001, dw=dw, hbm_bytes=16 << 30,
                     host_bytes=1 << 40, qps=qps, mrs=mrs, pt_entries=pt_entries, page_bits=21, pmtu=4096,
-                    memory="real", hbm_channels=hbm_channels, hbm_clock="sys", crc_impl="xor")
+                    memory="real", hbm_channels=hbm_channels, hbm_clock="hbm", hbm_mhz=250, crc_impl="xor")
                 add_macs(self, card.eth, init_clk, rst)
 
-                # HBM: the AXI ports of the adapter on the IP's, in sys.
-                hbm_ios = dict(i_aclk=sys_clk, i_aresetn=~rst, i_ref_clk=init_clk, i_apb_clk=init_clk,
+                # HBM: the AXI ports of the adapter on the IP's, in hbm.
+                hbm_ios = dict(i_aclk=hbm_clk, i_aresetn=~rst, i_ref_clk=init_clk, i_apb_clk=init_clk,
                     i_apb_resetn=~rst)
                 cattrip = Signal()
                 hbm_ios["o_cattrip"] = cattrip
@@ -440,10 +443,11 @@ proc template {ip dir name} {
   return $name/[get_property NAME $ip].veo
 }
 stage $name ip-cmac-done
-# HBM: 16 GB, the 32 AXI ports in sys (195 MHz), no switch (each port its pseudo-channel).
+# HBM: 16 GB, the 32 AXI ports at 250 MHz (the IP takes 225 to 450), no switch (each port its
+# pseudo-channel).
 create_ip -name hbm -vendor xilinx.com -library ip -module_name hbm_0 -dir $name/ip
 set hbm [get_ips hbm_0]
-props $hbm {USER_HBM_DENSITY 16GB USER_HBM_STACK 2 USER_AXI_CLK_FREQ 195 USER_AXI_INPUT_CLK_FREQ 195
+props $hbm {USER_HBM_DENSITY 16GB USER_HBM_STACK 2 USER_AXI_CLK_FREQ 250
   USER_HBM_REF_CLK_0 100 USER_HBM_REF_CLK_1 100 USER_APB_PCLK_0 100 USER_APB_PCLK_1 100
   USER_SWITCH_ENABLE_00 FALSE USER_SWITCH_ENABLE_01 FALSE} $name/ip_props.txt
 set veo [template $hbm $name $name]
@@ -521,7 +525,8 @@ def write(out, names, board="u55c"):
                         "create_clock -period 6.206 -name gt1_ref [get_ports gt1_refclk_p]\n"
                         # The ports cross with asynchronous FIFOs (Gray pointers, MultiReg): sys
                         # is asynchronous to every other clock (the GTs' clocks are named by the IP).
-                        + ("create_clock -period 10.000 -name pcie_ref [get_ports pcie_refclk_p]\n" if is_chip(name) else "") +
+                        + ("create_clock -period 10.000 -name pcie_ref [get_ports pcie_refclk_p]\n"
+                           "create_clock -period 4.000 -name hbm_clk [get_ports hbm_clk]\n" if is_chip(name) else "") +
                         "set_clock_groups -asynchronous -group [get_clocks sys_clk] "
                         "-group [get_clocks -filter {NAME != sys_clk}]\n")
                 for i, (site, gts, pin) in enumerate(BOARDS[board]["cmacs"]):
