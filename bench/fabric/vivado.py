@@ -509,7 +509,13 @@ report_timing_summary -max_paths 5 -file $name/synth_timing.rpt
 opt_design
 place_design
 stage $name placed
+# After placement (kept if the routing does not end in time): timing, congestion, the cells of
+# each part of the design.
+report_timing_summary -max_paths 10 -file $name/placed_timing.rpt
+report_design_analysis -congestion -file $name/placed_congestion.rpt
+report_utilization -hierarchical -hierarchical_depth 3 -file $name/placed_util_hier.rpt
 phys_opt_design
+stage $name phys-opt
 route_design
 phys_opt_design
 stage $name routed
