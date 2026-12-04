@@ -108,13 +108,14 @@ The same bench with `--memory real`: the card's adapters (`exiom/wide_axi.py`) b
 ports and the AXI ports of the hard blocks, and models of the blocks behind them
 (`bench/u55c_emu/models.py`):
 
-- HBM: the three ports (target, DMA, word path) in turn onto 4 pseudo-channels, line `n` on
-  channel `n % 4`, AXI3 of 256 bits at 450 MHz (a 128-byte line a burst of 4 beats). Model of a
-  channel: one data bus, a read's data 56 cycles (124 ns) after it is served, reads before writes
-  (writes queued up to 12, then served down to 4), 8 cycles to turn the bus around, 6 for a row
-  not open, a refresh of 117 cycles every 1755 (3.9 us). The adapter keeps the reads in order per
-  port and holds a read while a write of its line is not acknowledged (AXI orders neither; the
-  model serves the read first).
+- HBM: the three ports (target, DMA, word path) in turn onto all 32 pseudo-channels (the 16 GB:
+  a channel holds 512 MB), line `n` on channel `n % 32`, AXI3 of 256 bits in the target's clock
+  (195.3125 MHz: no clock crossing; 6.25 GB/s per channel, 200 GB/s for 25 GB/s needed). Model
+  of a channel: one data bus, a read's data 124 ns after it is served, reads before writes
+  (writes queued up to 12, then served down to 4), a turnaround to change direction, a row not
+  open, a refresh of 260 ns every 3.9 us. The adapter keeps the reads in order per port and holds
+  a read while a write of its line is not acknowledged (AXI orders neither; the model serves the
+  read first).
 - PCIe: the AXI4 slave bridge of the DMA IP (512 bits at 250 MHz), 1 us for a read (2 us in one
   run), 64 reads in flight (the tags), 13 GB/s each way. A transfer of the DMA is done once its
   writes to the host are acknowledged.
@@ -129,18 +130,19 @@ Results of 2026-12-04 (no data errors, no DMA errors in any case):
 |---|---|---|---|
 | WRITE, all pages resident | 196.0 Gb/s | 196.0 | |
 | READ | 195.5 | 195.5 | READ message latency p50 43 us (2 in flight per queue pair) |
-| Half WRITE, half READ | about 200 | 202.9 | |
+| Half WRITE, half READ | about 200 | 200.4 | |
 | WRITE, 1% out | 195.2 | 193.8 | miss served in 3.7 us (DMA 1.5 us) |
-| READ, 1% out | 195.2 | 195.5 | |
+| READ, 1% out | 195.2 | 195.2 | |
 | WRITE, 10% out | 187.8 | 175.3 | miss served in 3.7 us (2.1 us without the DMA) |
-| READ, 10% out | 191.7 | 189.2 | |
-| Mixed, 10% out | | 187.8 | |
+| READ, 10% out | 191.7 | 188.7 | |
+| Mixed, 10% out | | 183.8 | |
 | WRITE, 10% out, PCIe read 2 us | | 174.5 | miss served in 4.8 us |
 | WRITE, 10% out, no DMA (page table alone) | 187.8 | 187.8 | the HBM model alone costs nothing |
 
-Pseudo-channels (all pages resident): 2 channels give WRITE 184.9, READ 184.9, mixed 169.5
-(28.8 GB/s raw, less refresh and turnarounds, for 25 GB/s); 4 give the figures above; 8 give
-mixed 202.1. The card uses 4 (or 8, for margin; the U55C has 32).
+Other arrangements of the HBM (all pages resident): 4 channels with their AXI ports at 450 MHz
+(a clock crossing each) give WRITE 196.0, READ 195.5, mixed 202.9, but hold 2 GB; 2 of them
+give WRITE 184.9, READ 184.9, mixed 169.5; 8 in sys give mixed 206.0; 32 at 450 MHz mixed 206.4.
+The card uses all 32 in sys: the 16 GB, no crossing, the AXI logic at 195 MHz.
 
 Below 180 Gb/s: WRITE with 10% of the pages out. Not the bandwidth of the HBM or the PCIe (the
 page table alone gives 187.8 with the HBM model): each miss costs the DMA's PCIe latency on top
