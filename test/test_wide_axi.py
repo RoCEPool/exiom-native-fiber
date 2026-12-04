@@ -119,7 +119,7 @@ class TestWideAXI(unittest.TestCase):
         """All 32 pseudo-channels, the AXI ports in sys (no crossing)."""
         store = {}
         dut = WideAXI(4096, dw=DW, ports=3, channels=32, axi_dw=256, version="axi3", cd="sys", stride=1 << 29,
-            cmd_depth=4, rsp_depth=8, max_reads=8, max_writes=8)
+            cmd_depth=4, rsp_depth=4, max_reads=4, max_writes=8, wdat_depth=2)
         model = HBMModel(dut.axi, store, line_bytes=DW, rd_latency=24, b_latency=10, refresh_interval=300,
             refresh_cycles=30, turnaround=4, row_miss=3, base_mask=(1 << 29) - 1)
         self.run_case(dut, model, "sys", None, [list(range(0, 70)), list(range(1000, 1010)), [3000, 3033]],

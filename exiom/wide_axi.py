@@ -58,9 +58,10 @@ def _ungray(g):
 # AXI Engine (one channel, in its own clock) -------------------------------------------------------
 
 class _AXIEngine(LiteXModule):
-    """Commands of lines (``cmd``: adr (line of the channel), we, data, be) to AXI bursts on
-    ``axi``; read answers (whole lines) to ``rsp``, in order."""
-    def __init__(self, cmd, rsp, axi, dw, base, max_reads, max_writes, hazards, wcnt_bits=8):
+    """Commands of lines (``cmd``: adr (line of the channel), we) to AXI bursts on ``axi``, the
+    data of the writes from ``wdat`` (data, be: one per write, in their order); read answers
+    (whole lines) to ``rsp``, in order."""
+    def __init__(self, cmd, wdat, rsp, axi, dw, base, max_reads, max_writes, hazards, wcnt_bits=8):
         adw   = len(axi.w.data)
         beats = 8*dw//adw
         assert beats*adw == 8*dw
@@ -121,14 +122,12 @@ class _AXIEngine(LiteXModule):
             self.comb += safe.eq(1)
 
         # Commands.
-        wbuf   = stream.SyncFIFO([("data", 8*dw), ("be", dw)], 4, buffered=False)
-        self.submodules += wbuf
         rd_out = Signal(max=max_reads + 1)
         can_w  = Signal()
         can_r  = Signal()
         size   = log2_int(adw//8)
         self.comb += [
-            can_w.eq(cmd.valid & cmd.we & (wcount < max_writes) & wbuf.sink.ready),
+            can_w.eq(cmd.valid & cmd.we & (wcount < max_writes)),
             can_r.eq(cmd.valid & ~cmd.we & (rd_out < max_reads) & safe),
             axi.aw.valid.eq(can_w),
             axi.aw.addr.eq(base + (cmd.adr << lsh)),
@@ -142,19 +141,18 @@ class _AXIEngine(LiteXModule):
             axi.ar.size.eq(size),
             axi.ar.burst.eq(0b01),
             axi.ar.id.eq(0),
-            wbuf.sink.valid.eq(aw_hs),
-            wbuf.sink.data.eq(cmd.data),
-            wbuf.sink.be.eq(cmd.be),
             cmd.ready.eq(aw_hs | ar_hs),
         ]
 
-        # Write data: the beats of the line.
-        wsrc = wbuf.source
-        bcnt = Signal(max=max(beats, 2))
+        # Write data: the beats of the line, once its address has gone (AW before W).
+        wsrc  = wdat
+        bcnt  = Signal(max=max(beats, 2))
         wlast = Signal()
+        ahead = Signal(max=max_writes + 2)   # Addresses gone whose data has not.
+        self.sync += ahead.eq(ahead + aw_hs - (wsrc.valid & wsrc.ready))
         self.comb += [
             wlast.eq(bcnt == beats - 1),
-            axi.w.valid.eq(wsrc.valid),
+            axi.w.valid.eq(wsrc.valid & (ahead != 0)),
             axi.w.data.eq(Array(wsrc.data[adw*k:adw*(k + 1)] for k in range(beats))[bcnt]),
             axi.w.strb.eq(Array(wsrc.be[adw//8*k:adw//8*(k + 1)] for k in range(beats))[bcnt]),
             axi.w.last.eq(wlast),
@@ -201,7 +199,7 @@ class WideAXI(LiteXModule):
     ``track_writes``): every write taken is acknowledged."""
     def __init__(self, lines, dw=128, ports=1, channels=1, axi_dw=256, version="axi3", cd="hbm",
         cmd_depth=16, rsp_depth=32, max_reads=32, max_writes=16, order_depth=512, hazards=True,
-        base=0, stride=1 << 28, address_width=34, track_writes=False):
+        base=0, stride=1 << 28, address_width=34, track_writes=False, wdat_depth=4):
         abits = log2_int(lines, need_pow2=False) if lines > 1 else 1
         assert channels & (channels - 1) == 0
         kb    = log2_int(channels)
@@ -244,23 +242,29 @@ class WideAXI(LiteXModule):
         # To the channels; the reads in order (port, channel).
         order = stream.SyncFIFO([("port", pb), ("ch", max(kb, 1))], order_depth, buffered=True)
         self.submodules += order
-        cl = [("adr", cbits), ("we", 1), ("data", 8*dw), ("be", dw)]
-        cfifos, rfifos, engines = [], [], []
+        # Per channel: the commands (line, we), the data of the writes (taken with their command,
+        # in their order), the answers of the reads.
+        cl = [("adr", cbits), ("we", 1)]
+        wl = [("data", 8*dw), ("be", dw)]
+        cfifos, wfifos, rfifos, engines = [], [], [], []
         for k in range(channels):
             if cd == "sys":
                 # The AXI ports in sys (the HBM's AXI clocks can be any up to 450 MHz): no crossing.
                 cf = stream.SyncFIFO(cl, cmd_depth, buffered=True)
+                wf = stream.SyncFIFO(wl, wdat_depth, buffered=False)
                 rf = stream.SyncFIFO([("data", 8*dw)], rsp_depth, buffered=True)
             else:
                 cf = ClockDomainsRenamer({"write": "sys", "read": cd})(stream.AsyncFIFO(cl, cmd_depth, buffered=True))
+                wf = ClockDomainsRenamer({"write": "sys", "read": cd})(stream.AsyncFIFO(wl, wdat_depth, buffered=True))
                 rf = ClockDomainsRenamer({"write": cd, "read": "sys"})(stream.AsyncFIFO([("data", 8*dw)], rsp_depth, buffered=True))
             axi = AXIInterface(data_width=axi_dw, address_width=address_width, id_width=1, version=version,
                 clock_domain=cd)
-            eng = _AXIEngine(cf.source, rf.sink, axi, dw, base + k*stride, max_reads, max_writes, hazards)
+            eng = _AXIEngine(cf.source, wf.source, rf.sink, axi, dw, base + k*stride, max_reads, max_writes, hazards)
             if cd != "sys":
                 eng = ClockDomainsRenamer(cd)(eng)
-            self.submodules += cf, rf, eng
+            self.submodules += cf, wf, rf, eng
             cfifos.append(cf)
+            wfifos.append(wf)
             rfifos.append(rf)
             engines.append(eng)
             self.axi.append(axi)
@@ -269,20 +273,21 @@ class WideAXI(LiteXModule):
         go   = Signal()
         self.comb += [
             ch.eq(sel.adr[:kb] if kb else 0),
-            room.eq(Array(f.sink.ready for f in cfifos)[ch]),
+            room.eq(Array(f.sink.ready & (w.sink.ready | ~sel.we) for f, w in zip(cfifos, wfifos))[ch]),
             go.eq(sel.valid & room & (sel.we | order.sink.ready)),
             sel.ready.eq(go),
             order.sink.valid.eq(go & ~sel.we),
             order.sink.port.eq(grant),
             order.sink.ch.eq(ch),
         ]
-        for k, f in enumerate(cfifos):
+        for k, (f, w) in enumerate(zip(cfifos, wfifos)):
             self.comb += [
                 f.sink.valid.eq(go & (ch == k)),
                 f.sink.adr.eq(sel.adr[kb:] if kb else sel.adr),
                 f.sink.we.eq(sel.we),
-                f.sink.data.eq(sel.data),
-                f.sink.be.eq(sel.be),
+                w.sink.valid.eq(go & (ch == k) & sel.we),
+                w.sink.data.eq(sel.data),
+                w.sink.be.eq(sel.be),
             ]
 
         # Answers: from the channel of the read at the head of the order, through a register, to
