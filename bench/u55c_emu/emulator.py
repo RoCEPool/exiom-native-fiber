@@ -272,7 +272,8 @@ class Emulator:
         # connection exchange every 0.5 ms rather than 5 ms, or each request waits seconds.
         sys.setswitchinterval(0.0005)
         gens = {"sys": [self._host()], "eth0": [self._port(0)], "eth1": [self._port(1)]}
-        gens.update(self.card.generators())
+        for domain, extra in self.card.generators().items():
+            gens.setdefault(domain, []).extend(extra)
         run_simulation(self.card, gens, clocks=dict({"sys": 10, "eth0": 6, "eth1": 6}, **self.card.clocks(10)))
         if self.tcp is not None:
             self.tcp.close()

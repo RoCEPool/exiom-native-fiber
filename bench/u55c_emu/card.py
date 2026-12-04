@@ -15,7 +15,8 @@ domains ``eth0`` and ``eth1``, as the CMACs give them) in front of the wide RoCE
 - The HBM (lines of ``dw`` bytes, three ports: target, DMA, word path), smaller than the card's
   16 GB (``hbm_bytes``). ``memory="ideal"``: ``WideMemory`` (a command a cycle per port, a fixed
   latency). ``memory="real"``: the card's adapter (``WideAXI``: the ports striped over
-  ``hbm_channels`` AXI3 pseudo-channels in the domain ``hbm``) and ``HBMModel`` behind it.
+  ``hbm_channels`` AXI3 pseudo-channels: all 32 for the 16 GB, their AXI ports in ``sys``, or in
+  their own clock ``hbm`` at 450 MHz with ``hbm_clock="hbm"``) and ``HBMModel`` behind it.
 - The PCIe and the host memory (``host_bytes``: the bounce buffer of the driver). ``ideal``:
   ``WideMemory`` behind a latency. ``real``: ``WideAXI`` on the AXI4 slave bridge of the DMA IP
   (domain ``pcie``) and ``PCIeModel`` behind it.
@@ -42,6 +43,9 @@ from exiom.host      import FabricHost, PoolArbiter
 from exiom.eth_ports import EthPorts
 
 from bench.u55c_emu.models import HBMModel, PCIeModel, StoreView, MemoryView
+
+# The HBM model's times (models.HBMModel, in cycles of 450 MHz) in cycles of sys (195.3125 MHz).
+HBM_SYS_TIMES = dict(rd_latency=24, b_latency=10, refresh_interval=762, refresh_cycles=51, turnaround=4, row_miss=3)
 
 # Local Pool ---------------------------------------------------------------------------------------
 
@@ -119,8 +123,8 @@ class U55CCard(LiteXModule):
     word``, word ``i`` of line ``i // (dw // 4)``."""
     def __init__(self, mac, ip, node_id=0, dw=128, pdw=64, hbm_bytes=1 << 20, host_bytes=64 << 10,
         qps=8, mrs=4, pt_entries=512, page_bits=12, pmtu=1024, slots=4, pcie_latency=64,
-        hbm_latency=16, macs=16, memory="ideal", hbm_channels=4, hbm_model=None, pcie_model=None,
-        pcie_tags=64):
+        hbm_latency=16, macs=16, memory="ideal", hbm_channels=32, hbm_model=None, pcie_model=None,
+        pcie_tags=64, hbm_clock="sys"):
         self.dw          = dw
         self.node_id     = node_id
         self.window_bits = window_bits = log2_int(hbm_bytes//4)
@@ -136,8 +140,14 @@ class U55CCard(LiteXModule):
             self.hbm_view  = MemoryView(self.hbm.mem)
             self.host_view = MemoryView(self.hostmem.mem)
         elif memory == "real":
+            # HBM: ``hbm_clock`` "hbm" (450 MHz, a crossing per channel) or "sys" (the AXI ports
+            # in the target's clock: no crossing, 6.25 GB/s per pseudo-channel).
+            self.hbm_clock = hbm_clock
+            sys_axi = hbm_clock == "sys"
             self.hbm      = WideAXI(hbm_bytes//dw, dw=dw, ports=3, channels=hbm_channels, axi_dw=256,
-                version="axi3", cd="hbm", hazards=True)
+                version="axi3", cd=hbm_clock, hazards=True, stride=1 << 29,
+                cmd_depth=4 if sys_axi else 16, rsp_depth=8 if sys_axi else 32, max_reads=8 if sys_axi else 32,
+                max_writes=8 if sys_axi else 16)
             self.hostmem  = WideAXI(host_bytes//dw, dw=dw, ports=1, channels=1, axi_dw=512, version="axi4",
                 cd="pcie", hazards=True, max_reads=pcie_tags, max_writes=32, rsp_depth=64, address_width=64,
                 track_writes=True)
@@ -145,7 +155,10 @@ class U55CCard(LiteXModule):
             self.hbm_store, self.host_store = {}, {}
             self.hbm_view  = StoreView(self.hbm_store)
             self.host_view = StoreView(self.host_store)
-            self.hbm_model  = HBMModel(self.hbm.axi, self.hbm_store, line_bytes=dw, **(hbm_model or {}))
+            # The model's times in cycles of its clock (450 MHz, or sys at 195.3125 MHz).
+            times = HBM_SYS_TIMES if sys_axi else {}
+            self.hbm_model  = HBMModel(self.hbm.axi, self.hbm_store, line_bytes=dw, base_mask=(1 << 29) - 1,
+                **dict(times, **(hbm_model or {})))
             self.pcie_model = PCIeModel(self.hostmem.axi[0], self.host_store, line_bytes=dw,
                 **dict(dict(tags=pcie_tags), **(pcie_model or {})))
         else:
@@ -167,7 +180,8 @@ class U55CCard(LiteXModule):
     def generators(self):
         """Generators of the models, by clock domain (none for the ideal models)."""
         if self.memory == "real":
-            return {"hbm": [self.hbm_model.generator()], "pcie": [self.pcie_model.generator()]}
+            return {"hbm": [self.hbm_model.generator()], "pcie": [self.pcie_model.generator()]} \
+                if self.hbm_clock == "hbm" else {"sys": [self.hbm_model.generator()], "pcie": [self.pcie_model.generator()]}
         return {}
 
     def clocks(self, sys_period):

@@ -30,8 +30,8 @@ then takes another one out, as the memory tier does.
 
 Memories (``--memory``): ``ideal`` (``WideMemory``: a command a cycle per port, a fixed latency) or
 ``real`` (the card's AXI adapters, ``exiom.wide_axi.WideAXI``, and the models of the HBM and the
-PCIe behind them, ``models.py``: ``--hbm-channels`` pseudo-channels at 450 MHz, refresh,
-turnarounds, rows; the PCIe at 250 MHz with ``--pcie-us`` of latency, ``--pcie-tags`` reads in
+PCIe behind them, ``models.py``: ``--hbm-channels`` pseudo-channels (32: the 16 GB), their AXI
+ports at 195.3125 MHz or at 450 MHz (``--hbm-clock``), refresh, turnarounds, rows; the PCIe at 250 MHz with ``--pcie-us`` of latency, ``--pcie-tags`` reads in
 flight, 13 GB/s each way).
 
 Reported (JSON): goodput (payload bytes completed per second of card time, over the measurement
@@ -336,7 +336,7 @@ class QueuePair:
 class Bench:
     def __init__(self, case, qps=4, msg_kib=64, pmtu=4096, window=48, ack_every=8, reads=2, sim_us=150.0,
         warmup_us=30.0, timeout_us=40.0, miss_ratio=0.0, miss_us=2.0, hbm_kib=1024, slots=4, seed=1,
-        memory="ideal", hbm_channels=4, pcie_tags=64, pcie_us=1.0, miss_dma=True, hbm_model=None):
+        memory="ideal", hbm_channels=32, pcie_tags=64, pcie_us=1.0, miss_dma=True, hbm_model=None, hbm_clock="sys"):
         self.case, self.pmtu, self.window, self.ack_every, self.reads = case, pmtu, window, ack_every, reads
         self.msg = msg_kib*1024
         self.sim_ns, self.warm_ns, self.timeout_ns = sim_us*1e3, warmup_us*1e3, timeout_us*1e3
@@ -345,12 +345,13 @@ class Bench:
         self.memory, self.miss_dma = memory, miss_dma
         self.card = card = U55CCard(mac=CARD_MAC, ip=CARD_IP, hbm_bytes=hbm_kib*1024, qps=2*qps,
             pt_entries=hbm_kib//4, page_bits=12, pmtu=pmtu, slots=slots, memory=memory,
-            hbm_channels=hbm_channels, pcie_tags=pcie_tags, hbm_model=hbm_model,
+            hbm_channels=hbm_channels, pcie_tags=pcie_tags, hbm_model=hbm_model, hbm_clock=hbm_clock,
             pcie_model=dict(rd_latency=int(round(pcie_us*250))))
         card.roce_slots = slots
         self.mem_config = dict(memory=memory, miss_dma=miss_dma)
         if memory == "real":
-            self.mem_config.update(hbm_channels=hbm_channels, hbm_mhz=450, hbm_model=card.hbm_model.p,
+            self.mem_config.update(hbm_channels=hbm_channels, hbm_mhz=450 if hbm_clock == "hbm" else 195.3125,
+                hbm_model=card.hbm_model.p,
                 pcie_mhz=250, pcie_model=card.pcie_model.p)
         self.driver = CardDriver(card.host.bus, LineCPU(card.host_view, card.dw), buffer=0)
         self.pages = hbm_kib//4
@@ -638,7 +639,8 @@ class Bench:
         from test.fabric_sim import run_simulation
         t = time.time()
         gens = {"sys": [self.host(), final(), sampler()], "eth0": [self.port(0)], "eth1": [self.port(1)]}
-        gens.update(self.card.generators())
+        for domain, extra in self.card.generators().items():
+            gens.setdefault(domain, []).extend(extra)
         run_simulation(self.card, gens, clocks=dict(SIM, **self.card.clocks(SIM["sys"])))
         counters["fast_lines_window"] = lines.get("end", 0) - lines.get("start", 0)
         counters["written_lines_window"] = lines.get("written", 0)
@@ -716,7 +718,9 @@ def main():
     p.add_argument("--miss-us", type=float, default=2.0)
     p.add_argument("--slots", type=int, default=4, help="Receive slots of the target.")
     p.add_argument("--memory", default="ideal", choices=("ideal", "real"))
-    p.add_argument("--hbm-channels", type=int, default=4)
+    p.add_argument("--hbm-channels", type=int, default=32)
+    p.add_argument("--hbm-clock", default="sys", choices=("hbm", "sys"),
+        help="AXI clock of the HBM ports: hbm (450 MHz, a crossing per channel) or sys (195.3125 MHz).")
     p.add_argument("--pcie-tags", type=int, default=64)
     p.add_argument("--pcie-us", type=float, default=1.0)
     p.add_argument("--no-miss-dma", action="store_true", help="Misses served by the page table alone.")
@@ -724,7 +728,7 @@ def main():
     a = p.parse_args()
     r = Bench(a.case, qps=a.qps, msg_kib=a.msg_kib, pmtu=a.pmtu, window=a.window, reads=a.reads, sim_us=a.sim_us,
               warmup_us=a.warmup_us, timeout_us=a.timeout_us, miss_ratio=a.miss_ratio, miss_us=a.miss_us, slots=a.slots,
-              memory=a.memory, hbm_channels=a.hbm_channels, pcie_tags=a.pcie_tags, pcie_us=a.pcie_us,
+              memory=a.memory, hbm_channels=a.hbm_channels, hbm_clock=a.hbm_clock, pcie_tags=a.pcie_tags, pcie_us=a.pcie_us,
               miss_dma=not a.no_miss_dma).run()
     line = json.dumps(r)
     print(line, flush=True)

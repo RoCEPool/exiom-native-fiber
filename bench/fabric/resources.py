@@ -127,7 +127,8 @@ class RoCEWideTop(LiteXModule):
 class WideAXITop(LiteXModule):
     """The card's adapters of the wide ports to the AXI ports of its hard blocks (exiom/wide_axi.py),
     their ports and AXI ports as pins. ``hbm``: three wide ports of 128 bytes on four HBM
-    pseudo-channels (AXI3, 256 bits); ``pcie``: one port on the AXI4 bridge of the DMA IP (512
+    pseudo-channels (AXI3, 256 bits, own clock); ``hbm32``: on all 32 (16 GB), the AXI ports in
+    sys; ``pcie``: one port on the AXI4 bridge of the DMA IP (512
     bits). ``engine``: one HBM channel alone (what runs in the clock of the HBM, 450 MHz)."""
     def __init__(self, kind="hbm", dw=128, lines=1 << 27):
         self.cd_sys = ClockDomain("sys")
@@ -147,6 +148,9 @@ class WideAXITop(LiteXModule):
             self.ios |= {self.cd_hbm.clk, self.cd_hbm.rst, self.cd_pcie.clk, self.cd_pcie.rst}
             if kind == "hbm":
                 self.adapter = a = WideAXI(lines, dw=dw, ports=3, channels=4, axi_dw=256, version="axi3", cd="hbm")
+            elif kind == "hbm32":
+                self.adapter = a = WideAXI(lines, dw=dw, ports=3, channels=32, axi_dw=256, version="axi3", cd="sys",
+                    stride=1 << 29, cmd_depth=4, rsp_depth=8, max_reads=8, max_writes=8)
             else:
                 self.adapter = a = WideAXI(1 << 16, dw=dw, ports=1, channels=1, axi_dw=512, version="axi4", cd="pcie",
                     max_reads=64, max_writes=32, rsp_depth=64, address_width=64, track_writes=True)
@@ -302,6 +306,7 @@ def main():
         configurations.append((f"RoCE target, {args.roce_wide}-byte beats, 16 QPs", lambda: RoCEWideTop(dw=args.roce_wide)))
         if args.roce_wide == 128:
             configurations.append(("HBM adapter, 3 ports, 4 channels", lambda: WideAXITop("hbm")))
+            configurations.append(("HBM adapter, 32 channels in sys", lambda: WideAXITop("hbm32")))
             configurations.append(("HBM channel (450 MHz)", lambda: WideAXITop("engine")))
             configurations.append(("PCIe adapter (AXI4 bridge)", lambda: WideAXITop("pcie")))
     else:
