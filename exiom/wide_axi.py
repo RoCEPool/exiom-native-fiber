@@ -98,20 +98,25 @@ class _AXIEngine(LiteXModule):
             ]
 
         # Read after write: the line of the read at the head compared with the writes in flight,
-        # a cycle before the read goes (the compare is a register: off the path of the clock of
-        # the HBM). The writes in flight only go while the read is at the head: a stale compare
-        # only holds a read longer.
+        # in two register stages (each entry's compare, then their OR: off the paths of the
+        # clock), so the read goes two cycles after it reaches the head; at once when no write is
+        # in flight. While a read is at the head writes in flight only go (no write is taken): a
+        # stale compare only holds a read longer.
         safe = Signal()
         if hazards:
-            hit     = Signal()
-            hit_r   = Signal()
-            checked = Signal()
-            self.comb += hit.eq(reduce(or_, [wval[j] & (wadr[j] == cmd.adr) for j in range(max_writes)]))
+            match = Signal(max_writes)
+            hit_r = Signal()
+            c1    = Signal()
+            c2    = Signal()
+            stay  = Signal()
+            self.comb += stay.eq(cmd.valid & ~cmd.ready)
             self.sync += [
-                hit_r.eq(hit),
-                checked.eq(cmd.valid & ~cmd.ready),
+                match.eq(Cat(*[wval[j] & (wadr[j] == cmd.adr) for j in range(max_writes)])),
+                hit_r.eq(match != 0),
+                c1.eq(stay),
+                c2.eq(c1 & stay),
             ]
-            self.comb += safe.eq(checked & ~hit_r)
+            self.comb += safe.eq((wval == 0) | (c2 & ~hit_r))
         else:
             self.comb += safe.eq(1)
 
