@@ -447,7 +447,7 @@ stage $name ip-cmac-done
 # pseudo-channel).
 create_ip -name hbm -vendor xilinx.com -library ip -module_name hbm_0 -dir $name/ip
 set hbm [get_ips hbm_0]
-props $hbm {USER_HBM_DENSITY 16GB USER_HBM_STACK 2 USER_AXI_CLK_FREQ 250
+props $hbm {USER_HBM_DENSITY 16GB USER_HBM_STACK 2 USER_AXI_CLK_FREQ 250 USER_XSDB_INTF_EN FALSE
   USER_HBM_REF_CLK_0 100 USER_HBM_REF_CLK_1 100 USER_APB_PCLK_0 100 USER_APB_PCLK_1 100
   USER_SWITCH_ENABLE_00 FALSE USER_SWITCH_ENABLE_01 FALSE} $name/ip_props.txt
 set veo [template $hbm $name $name]
@@ -494,6 +494,16 @@ read_verilog [list $name/top.v $name/hbm_wrap.v $name/pcie_wrap.v]
 synth_design -top top -part $part -flatten_hierarchy rebuilt
 stage $name synthesized
 read_xdc $name/clock.xdc
+# A debug hub some IP brings (the HBM's XSDB, if the property above is refused): its clock, the
+# 100 MHz init_clk after its buffer (opt_design stops on a hub without a clock: run gh-47260199983).
+if {[llength [get_debug_cores -quiet dbg_hub]]} {
+  set net [get_nets -quiet init_clk_IBUF_BUFG]
+  if {![llength $net]} { set net [get_nets -quiet -of_objects [get_pins -quiet -hier -filter {NAME =~ hbm_wrap/ip/*APB_0_PCLK}]] }
+  set_property C_CLK_INPUT_FREQ_HZ 100000000 [get_debug_cores dbg_hub]
+  set_property C_ENABLE_CLK_DIVIDER false [get_debug_cores dbg_hub]
+  connect_debug_port dbg_hub/clk [lindex $net 0]
+  set f [open $name/ip_props.txt a]; puts $f "DEBUG HUB clock: $net"; close $f
+}
 report_utilization -file $name/synth_util.rpt
 report_timing_summary -max_paths 5 -file $name/synth_timing.rpt
 opt_design
