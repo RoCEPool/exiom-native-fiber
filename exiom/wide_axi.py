@@ -199,7 +199,8 @@ class WideAXI(LiteXModule):
     ``track_writes``): every write taken is acknowledged."""
     def __init__(self, lines, dw=128, ports=1, channels=1, axi_dw=256, version="axi3", cd="hbm",
         cmd_depth=16, rsp_depth=32, max_reads=32, max_writes=16, order_depth=512, hazards=True,
-        base=0, stride=1 << 28, address_width=34, track_writes=False, wdat_depth=4, group=8):
+        base=0, stride=1 << 28, address_width=34, track_writes=False, wdat_depth=4, group=8,
+        axi_regs=False, rsp_regs=False):
         abits = log2_int(lines, need_pow2=False) if lines > 1 else 1
         assert channels & (channels - 1) == 0
         kb    = log2_int(channels)
@@ -265,12 +266,42 @@ class WideAXI(LiteXModule):
                 rf = ClockDomainsRenamer({"write": cd, "read": "sys"})(stream.AsyncFIFO([("data", 8*dw)], rsp_depth, buffered=True))
             axi = AXIInterface(data_width=axi_dw, address_width=address_width, id_width=1, version=version,
                 clock_domain=cd)
-            eng = _AXIEngine(cf.source, wf.source, rf.sink, axi, dw, base + k*stride, max_reads, max_writes, hazards)
+            if axi_regs:
+                # A register slice each way on every AXI channel (``axi_regs``): no path from the
+                # hard block's ports into the FIFOs' logic (run gh-47343639675: the HBM's ARREADY
+                # and WREADY to the FIFOs' read side in 4 levels, +0.000 ns at 250 MHz).
+                inner = AXIInterface(data_width=axi_dw, address_width=address_width, id_width=1, version=version,
+                    clock_domain=cd)
+                regs = []
+                for name in ("aw", "w", "ar"):
+                    src, dst = getattr(inner, name), getattr(axi, name)
+                    r = stream.Buffer(src.description, pipe_valid=True, pipe_ready=True)
+                    regs.append(r)
+                    self.comb += [src.connect(r.sink), r.source.connect(dst)]
+                for name in ("b", "r"):
+                    src, dst = getattr(axi, name), getattr(inner, name)
+                    r = stream.Buffer(src.description, pipe_valid=True, pipe_ready=True)
+                    regs.append(r)
+                    self.comb += [src.connect(r.sink), r.source.connect(dst)]
+                for r in regs:
+                    self.submodules += r if cd == "sys" else ClockDomainsRenamer(cd)(r)
+            else:
+                inner = axi
+            eng = _AXIEngine(cf.source, wf.source, rf.sink, inner, dw, base + k*stride, max_reads, max_writes, hazards)
             if cd != "sys":
                 eng = ClockDomainsRenamer(cd)(eng)
             self.submodules += cf, wf, rf, eng
             cfifos.append(cf)
             wfifos.append(wf)
+            if rsp_regs:
+                # The answers' ready registered (``rsp_regs``): the merge of a group does not reach
+                # the FIFOs' read side (run gh-47343639675: sys's worst path, 6 levels from a
+                # FIFO's state to its output register).
+                rb = stream.Buffer([("data", 8*dw)], pipe_valid=False, pipe_ready=True)
+                self.submodules += rb
+                self.comb += rf.source.connect(rb.sink)
+                rf = Record([])
+                rf.source = rb.source
             rfifos.append(rf)
             engines.append(eng)
             self.axi.append(axi)

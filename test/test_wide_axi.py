@@ -130,7 +130,7 @@ class TestWideAXI(unittest.TestCase):
         """All 32 pseudo-channels in their own clock (250 MHz: the HBM IP takes 225 to 450)."""
         store = {}
         dut = WideAXI(4096, dw=DW, ports=3, channels=32, axi_dw=256, version="axi3", cd="hbm", stride=1 << 29,
-            cmd_depth=4, rsp_depth=4, max_reads=4, max_writes=8, wdat_depth=4)
+            cmd_depth=4, rsp_depth=4, max_reads=4, max_writes=8, wdat_depth=4, axi_regs=True, rsp_regs=True)
         model = HBMModel(dut.axi, store, line_bytes=DW, rd_latency=31, b_latency=13, refresh_interval=300,
             refresh_cycles=30, turnaround=4, row_miss=3, base_mask=(1 << 29) - 1)
         self.run_case(dut, model, "hbm", 26, [list(range(0, 70)), list(range(1000, 1010)), [3000, 3033]],
@@ -140,7 +140,7 @@ class TestWideAXI(unittest.TestCase):
     def test_pcie(self):
         store = {}
         dut = WideAXI(512, dw=DW, ports=1, channels=1, axi_dw=512, version="axi4", cd="pcie", hazards=True,
-            max_reads=8, max_writes=32, rsp_depth=64, address_width=64, track_writes=True)
+            max_reads=8, max_writes=32, rsp_depth=64, address_width=64, track_writes=True, axi_regs=True)
         model = PCIeModel(dut.axi[0], store, line_bytes=DW, rd_latency=60, tags=8)
         # The bridge takes a read before the data of an earlier write (AXI does not order them):
         # the hazard table holds it.
