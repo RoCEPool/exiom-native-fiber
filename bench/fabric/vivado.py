@@ -514,7 +514,10 @@ if {[catch {
   set cr [get_clock_regions -of_objects [get_sites $site]]
   regexp {X(\\d+)Y(\\d+)} $cr - cx cy
   set regions {}
-  foreach dx {-1 0 1} { foreach dy {-1 0 1} {
+  # The hard block's region and the one beside it towards the fabric only (run gh-47544176618:
+  # with 3 x 2 regions the interface's output registers sat 2.1 ns of routing from the hard
+  # block's inputs, -0.247 ns at 500 MHz).
+  foreach dx {-1 0} { foreach dy {0} {
     set r [get_clock_regions -quiet X[expr {$cx + $dx}]Y[expr {$cy + $dy}]]
     if {[llength $r]} { lappend regions "CLOCKREGION_$r:CLOCKREGION_$r" }
   } }
@@ -557,17 +560,22 @@ report_utilization -file $name/util.rpt
 report_timing_summary -max_paths 10 -file $name/timing.rpt
 report_timing -max_paths 1 -nworst 1 -sort_by slack -file $name/worst.rpt
 report_clock_interaction -file $name/clocks.rpt
-# Every failing endpoint (its worst path), and the count per clock and destination cell, so a
-# run that fails says where all of it fails (run gh-47484777317: 3006 endpoints on sys, 10 shown).
-report_timing -max_paths 5000 -nworst 1 -slack_lesser_than 0 -sort_by slack -file $name/failing.rpt
+# The 400 worst failing endpoints (failing.rpt: 5000 made it over the 20 MB the reports' branch
+# takes, run gh-47544176618), and every failing endpoint counted per clock and destination cell,
+# and per start cell (failing_summary.txt).
+report_timing -max_paths 400 -nworst 1 -slack_lesser_than 0 -sort_by slack -file $name/failing.rpt
 set f [open $name/failing_summary.txt w]
 set per [dict create]
+set src [dict create]
 foreach p [get_timing_paths -max_paths 5000 -nworst 1 -slack_lesser_than 0] {
   set c [get_property ENDPOINT_CLOCK $p]
   set e [get_cells -quiet -of_objects [get_property ENDPOINT_PIN $p]]
   dict incr per "$c [regsub -all {[0-9]+} [get_property NAME $e] N]"
+  set sc [get_cells -quiet -of_objects [get_property STARTPOINT_PIN $p]]
+  dict incr src "$c from [regsub -all {[0-9]+} [get_property NAME $sc] N]"
 }
 dict for {k n} $per { puts $f "$n $k" }
+dict for {k n} $src { puts $f "$n $k" }
 close $f
 puts "DONE $name"
 """
