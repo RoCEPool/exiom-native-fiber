@@ -307,7 +307,12 @@ class EthPorts(LiteXModule):
         hits     = Signal(macs)
         dest     = Signal(pbits)
         dest_r   = Signal(pbits)
-        self.comb += [hits[m].eq(valid[m] & (addr[m] == _be(b.data, 0, 6))) for m in range(macs)]
+        # The lookup of the destination with the beat going into the stage, registered with it
+        # (run gh-47484777317: the compare of the address on the stage's output, then the port's
+        # ready back to the target, 11 levels, -0.36 ns at 195 MHz after placement).
+        s_in = tx_stage.sink
+        self.sync += If(s_in.valid & s_in.ready,
+            *[hits[m].eq(valid[m] & (addr[m] == _be(s_in.data, 0, 6))) for m in range(macs)])
         self.comb += If(first_tx,
             *[If(hits[m], dest.eq(port[m])) for m in reversed(range(macs))]
         ).Else(dest.eq(dest_r))

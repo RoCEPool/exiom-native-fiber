@@ -666,11 +666,26 @@ class FabricRoCEWide(LiteXModule):
         offb = Signal(64)
         ea   = Signal(16)
         eb   = Signal(16)
+        sa   = Signal(page_bits + 16)
+        sb   = Signal(page_bits + 17)
+        mr_off = [Signal(16, name=f"mr_off{i}") for i in range(mrs)]
+        mr_lo  = [Signal(page_bits, name=f"mr_lo{i}") for i in range(mrs)]
+        self.sync += [mr_off[i].eq(mr_base[i] - mr_va[i][page_bits:page_bits + 16]) for i in range(mrs)]
+        self.sync += [mr_lo[i].eq(mr_va[i][:page_bits]) for i in range(mrs)]
+        mr_off = Array(mr_off)
+        mr_lo  = Array(mr_lo)
         self.comb += [
             offa.eq(pva - mr_va[pmr]),
             offb.eq(pva - mr_va[pmr] + Mux(plen == 0, 0, plen - 1)),
-            ea.eq(mr_base[pmr] + offa[page_bits:]),
-            eb.eq(mr_base[pmr] + offb[page_bits:]),
+            # The entries (16 bits) without the 64-bit subtraction on the way to the page table's
+            # address (run gh-47484777317: 14 levels, -0.39 ns at 195 MHz after placement):
+            # base + (va' - va) >> page_bits == (base - va >> page_bits) + va' >> page_bits - (va'
+            # below va within the page), modulo 2**16. mr_off: base - va >> page_bits, a register
+            # per region.
+            sa.eq(pva[:page_bits + 16]),
+            sb.eq(pva[:page_bits + 16] + Mux(plen == 0, 0, plen - 1)),
+            ea.eq(mr_off[pmr] + sa[page_bits:] - (sa[:page_bits] < mr_lo[pmr])),
+            eb.eq(mr_off[pmr] + sb[page_bits:page_bits + 16] - (sb[:page_bits] < mr_lo[pmr])),
             pt_a.adr.eq(ea),
             pt_b.adr.eq(eb),
         ]
