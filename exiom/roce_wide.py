@@ -622,6 +622,16 @@ class FabricRoCEWide(LiteXModule):
         npkts = Signal(24)
         self.sync += npkts.eq(Mux(e.dlen == 0, 1, (e.dlen + pmtu - 1)[pmtu_bits:]))
 
+        # The queue pair's write state a cycle earlier, from q_c (as q), so the checks below start
+        # from registers (Yosys: qp_wleft[q] to bad_next was the target's longest path, 14 levels).
+        wl_r     = Signal(32)
+        wl_small = Signal()
+        wact_r   = Signal()
+        self.sync += [
+            wl_r.eq(qp_wleft[q_c]),
+            wl_small.eq(qp_wleft[q_c] <= pmtu),
+            wact_r.eq(qp_wact[q_c]),
+        ]
         bad_first = Signal()   # WRITE FIRST / ONLY invalid.
         bad_next  = Signal()   # WRITE MIDDLE / LAST invalid.
         psn1      = Signal(24)
@@ -630,9 +640,9 @@ class FabricRoCEWide(LiteXModule):
             bad_first.eq(~aligned | qp_wact[q] |
                 (w_first & ((pay != pmtu) | (e.dlen <= pmtu))) |
                 (w_only & (pay != e.dlen))),
-            bad_next.eq(~aligned | ~qp_wact[q] |
-                (w_middle & ((pay != pmtu) | (qp_wleft[q] <= pmtu))) |
-                (w_last & ((pay != qp_wleft[q]) | (pay == 0)))),
+            bad_next.eq(~aligned | ~wact_r |
+                (w_middle & ((pay != pmtu) | wl_small)) |
+                (w_last & ((pay != wl_r) | (pay == 0)))),
             psn1.eq(e.psn + 1),
             psnn.eq(e.psn + npkts),
         ]
@@ -674,6 +684,11 @@ class FabricRoCEWide(LiteXModule):
         self.sync += [mr_lo[i].eq(mr_va[i][:page_bits]) for i in range(mrs)]
         mr_off = Array(mr_off)
         mr_lo  = Array(mr_lo)
+        # The page table's addresses through a register (the reads answer two cycles after the
+        # state that sets pva: each such state is held two cycles before its answers are used).
+        ea_q = Signal(16)
+        eb_q = Signal(16)
+        self.sync += [ea_q.eq(ea), eb_q.eq(eb)]
         self.comb += [
             offa.eq(pva - mr_va[pmr]),
             offb.eq(pva - mr_va[pmr] + Mux(plen == 0, 0, plen - 1)),
@@ -686,8 +701,8 @@ class FabricRoCEWide(LiteXModule):
             sb.eq(pva[:page_bits + 16] + Mux(plen == 0, 0, plen - 1)),
             ea.eq(mr_off[pmr] + sa[page_bits:] - (sa[:page_bits] < mr_lo[pmr])),
             eb.eq(mr_off[pmr] + sb[page_bits:page_bits + 16] - (sb[:page_bits] < mr_lo[pmr])),
-            pt_a.adr.eq(ea),
-            pt_b.adr.eq(eb),
+            pt_a.adr.eq(ea_q),
+            pt_b.adr.eq(eb_q),
         ]
         ga = Signal(abits); gb = Signal(abits); resa = Signal(); resb = Signal()
         loca = Signal(); locb = Signal()
@@ -937,6 +952,11 @@ class FabricRoCEWide(LiteXModule):
         fsm.act("WRITE-ADDR",
             pva.eq(cva), pmr.eq(cmr), plen.eq(clen),
             rd_adr.eq(Mux(sh_rx, ROCE_HEADER_RETH >> dbits, ROCE_HEADER >> dbits)),
+            NextState("WRITE-ADDR-2")
+        )
+        fsm.act("WRITE-ADDR-2",   # The page table's address registered.
+            pva.eq(cva), pmr.eq(cmr), plen.eq(clen),
+            rd_adr.eq(Mux(sh_rx, ROCE_HEADER_RETH >> dbits, ROCE_HEADER >> dbits)),
             NextState("WRITE-START")
         )
         fsm.act("WRITE-START",
@@ -1071,6 +1091,10 @@ class FabricRoCEWide(LiteXModule):
         fsm.act("READ-NEXT",
             pva.eq(cva), pmr.eq(cmr), plen.eq(pk),
             NextValue(clen, pk),
+            NextState("READ-NEXT-2")
+        )
+        fsm.act("READ-NEXT-2",    # The page table's address registered (clen is pk now).
+            pva.eq(cva), pmr.eq(cmr), plen.eq(clen),
             NextState("READ-CHECK")
         )
         fsm.act("READ-CHECK",
@@ -1147,7 +1171,11 @@ class FabricRoCEWide(LiteXModule):
                 NextValue(s_syn, ROCE_SYN_ACK), NextValue(s_msn, rmsn), NextValue(s_len, clen),
                 NextValue(s_cnp, 0), NextValue(s_data, 1),
                 NextState("READ-WORD-QUEUE")
-            ).Else(NextState("READ-WORD-1"))
+            ).Else(NextState("READ-WORD-0"))
+        )
+        fsm.act("READ-WORD-0",    # The page table's address registered.
+            pva.eq(cva + (wi << 2)), pmr.eq(cmr), plen.eq(4),
+            NextState("READ-WORD-1")
         )
         rword = Signal(32)
         fsm.act("READ-WORD-1",
