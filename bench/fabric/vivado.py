@@ -35,7 +35,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # -2). "any": the first CMAC sites and GTs the IP offers, the reference clocks placed by Vivado.
 BOARDS = {
     "u55c": {"part": "xcvu47p-fsvh2892-2-e",
-             "cmacs": [("CMACE4_X0Y3", "X0Y24~X0Y27", "AD42"), ("CMACE4_X0Y4", "X0Y28~X0Y31", "AB42")]},
+             "cmacs": [("CMACE4_X0Y3", "X0Y24~X0Y27", "AD42"), ("CMACE4_X0Y4", "X0Y28~X0Y31", "AB42")],
+             # PCIe x16 (AMD's U55C board files): block, reference clock pin, PERST# pin.
+             "pcie": ("PCIE4C_X1Y1", "AR15", "BF41")},
     "any":  {"part": "xcvu47p-fsvh2892-2-e", "cmacs": []},
 }
 
@@ -473,6 +475,8 @@ foreach {kind pairs} {
     continue
   }
   set pcie [get_ips pcie_$kind]
+  # The board's PCIe block (board.tcl: the U55C's x16 is PCIE4C_X1Y1, reference clock AR15).
+  if {[info exists pcie_site]} { lappend pairs pcie_blk_locn $pcie_site }
   props $pcie $pairs $name/ip_props.txt
   set veo [template $pcie $name $name]
   if {![catch {exec python3 ipwrap.py pcie $veo $name/pcie_wrap.v --log $name/wrap.log} err]} {
@@ -550,9 +554,16 @@ def write(out, names, board="u55c"):
                         "-group [get_clocks -filter {NAME != sys_clk}]\n")
                 for i, (site, gts, pin) in enumerate(BOARDS[board]["cmacs"]):
                     f.write(f"set_property PACKAGE_PIN {pin} [get_ports gt{i}_refclk_p]\n")
+                if is_chip(name) and "pcie" in BOARDS[board]:
+                    site, refclk, perst = BOARDS[board]["pcie"]
+                    f.write(f"set_property PACKAGE_PIN {refclk} [get_ports pcie_refclk_p]\n"
+                            f"set_property -dict {{PACKAGE_PIN {perst} IOSTANDARD LVCMOS18}} [get_ports pcie_perst_n]\n"
+                            "set_false_path -from [get_ports pcie_perst_n]\n")
             with open(os.path.join(out, name, "board.tcl"), "w") as f:
                 f.write(f"# {board}\nset cmac_sites {{" +
                         " ".join(f"{{{site} {gts}}}" for site, gts, pin in BOARDS[board]["cmacs"]) + "}\n")
+                if "pcie" in BOARDS[board]:
+                    f.write(f"set pcie_site {BOARDS[board]['pcie'][0]}\n")
         else:
             write_verilog(RoCEWideTop(dw=dw), os.path.join(out, name, "top.v"))
             with open(os.path.join(out, name, "clock.xdc"), "w") as f:
