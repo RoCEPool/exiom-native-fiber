@@ -518,7 +518,9 @@ if {[catch {
     set r [get_clock_regions -quiet X[expr {$cx + $dx}]Y[expr {$cy + $dy}]]
     if {[llength $r]} { lappend regions "CLOCKREGION_$r:CLOCKREGION_$r" }
   } }
-  set core [get_cells -hier -filter {NAME =~ pcie_wrap/ip/inst/pcie4c_ip_i && IS_PRIMITIVE == 0}]
+  # The 512-bit interface only: the core's GTs (in its hierarchy too) stay in their quads (run
+  # gh-47535226334: the whole core in the pblock left no room for its GTYE4_COMMONs).
+  set core [get_cells -hier -filter {NAME =~ pcie_wrap/ip/inst/pcie4c_ip_i/*pcie4_0_512b_intfc_mod && IS_PRIMITIVE == 0}]
   if {![llength $core] || ![llength $regions]} { error "no core cell ($core) or regions ($regions)" }
   create_pblock pb_pcie_core
   add_cells_to_pblock pb_pcie_core $core
