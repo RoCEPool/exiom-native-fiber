@@ -200,7 +200,7 @@ class WideAXI(LiteXModule):
     def __init__(self, lines, dw=128, ports=1, channels=1, axi_dw=256, version="axi3", cd="hbm",
         cmd_depth=16, rsp_depth=32, max_reads=32, max_writes=16, order_depth=512, hazards=True,
         base=0, stride=1 << 28, address_width=34, track_writes=False, wdat_depth=4, group=8,
-        axi_regs=False, rsp_regs=False):
+        axi_regs=False, rsp_regs=False, chan_regs=False):
         abits = log2_int(lines, need_pow2=False) if lines > 1 else 1
         assert channels & (channels - 1) == 0
         kb    = log2_int(channels)
@@ -311,7 +311,10 @@ class WideAXI(LiteXModule):
         g   = Signal(ngb)
         go  = Signal()
         gl  = [("adr", cbits), ("c", max(gb, 1)), ("we", 1), ("data", 8*dw), ("be", dw)]
-        gbufs = [stream.Buffer(gl, pipe_valid=True) for _ in range(ng)]
+        # Both ways registered: a group's FIFOs being full does not reach the ports (run
+        # gh-47544176618: a channel FIFO's level to port 0's ready, 7 levels, 4.8 ns of routing
+        # across the HBM's channels, -1.02 ns at 195 MHz after placement).
+        gbufs = [stream.Buffer(gl, pipe_valid=True, pipe_ready=True) for _ in range(ng)]
         self.submodules += gbufs
         self.comb += [
             ch.eq(sel.adr[:kb] if kb else 0),
@@ -331,6 +334,12 @@ class WideAXI(LiteXModule):
                 gbuf.sink.data.eq(sel.data),
                 gbuf.sink.be.eq(sel.be),
             ]
+        # What the group's dispatch waits for per channel: its register (``chan_regs``), else its
+        # FIFOs.
+        cbufs = {}
+        chan_ready = {}
+        for k in range(channels):
+            chan_ready[k] = Signal(name=f"chan_ready{k}")
         gouts = []
         for j, gbuf in enumerate(gbufs):
             members = list(range(j*gsz, (j + 1)*gsz))
@@ -341,22 +350,50 @@ class WideAXI(LiteXModule):
             gouts.append(gout)
             ggo = Signal(name=f"ggo{j}")
             self.comb += [
-                ggo.eq(gs.valid & Array(cfifos[k].sink.ready & (wfifos[k].sink.ready | ~gs.we) for k in members)[gs.c] &
-                    (gs.we | gorder.sink.ready)),
+                ggo.eq(gs.valid & Array(chan_ready[k] for k in members)[gs.c] & (gs.we | gorder.sink.ready)),
                 gs.ready.eq(ggo),
                 gorder.sink.valid.eq(ggo & ~gs.we),
                 gorder.sink.c.eq(gs.c),
             ]
             for i, k in enumerate(members):
                 f, w = cfifos[k], wfifos[k]
-                self.comb += [
-                    f.sink.valid.eq(ggo & (gs.c == i)),
-                    f.sink.adr.eq(gs.adr),
-                    f.sink.we.eq(gs.we),
-                    w.sink.valid.eq(ggo & (gs.c == i) & gs.we),
-                    w.sink.data.eq(gs.data),
-                    w.sink.be.eq(gs.be),
-                ]
+                if chan_regs:
+                    # A register each way in front of each channel (``chan_regs``): the group's
+                    # dispatch sees registers, not the channel's FIFOs (run gh-47544176618: a
+                    # channel FIFO's full flag through the group's choice to the FIFO's write
+                    # enable, 6 levels, 4.6 ns of routing, -0.90 ns at 195 MHz).
+                    cb = stream.Buffer([("adr", cbits), ("we", 1), ("data", 8*dw), ("be", dw)],
+                        pipe_valid=True, pipe_ready=True)
+                    self.submodules += cb
+                    cgo = Signal(name=f"cgo{k}")
+                    self.comb += [
+                        cb.sink.valid.eq(ggo & (gs.c == i)),
+                        cb.sink.adr.eq(gs.adr),
+                        cb.sink.we.eq(gs.we),
+                        cb.sink.data.eq(gs.data),
+                        cb.sink.be.eq(gs.be),
+                        cgo.eq(cb.source.valid & f.sink.ready & (w.sink.ready | ~cb.source.we)),
+                        cb.source.ready.eq(cgo),
+                        f.sink.valid.eq(cgo),
+                        f.sink.adr.eq(cb.source.adr),
+                        f.sink.we.eq(cb.source.we),
+                        w.sink.valid.eq(cgo & cb.source.we),
+                        w.sink.data.eq(cb.source.data),
+                        w.sink.be.eq(cb.source.be),
+                    ]
+                    cbufs[k] = cb
+                else:
+                    self.comb += [
+                        f.sink.valid.eq(ggo & (gs.c == i)),
+                        f.sink.adr.eq(gs.adr),
+                        f.sink.we.eq(gs.we),
+                        w.sink.valid.eq(ggo & (gs.c == i) & gs.we),
+                        w.sink.data.eq(gs.data),
+                        w.sink.be.eq(gs.be),
+                    ]
+            for k in members:
+                self.comb += chan_ready[k].eq(cbufs[k].sink.ready if chan_regs else
+                    cfifos[k].sink.ready & (wfifos[k].sink.ready | ~gs.we))
             # The group's answers, in the order of its reads, through a register.
             go_ = gorder.source
             gtake = Signal(name=f"gtake{j}")

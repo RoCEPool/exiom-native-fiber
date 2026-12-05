@@ -155,7 +155,7 @@ class U55CCard(LiteXModule):
                 version="axi3", cd=hbm_clock, hazards=True, stride=1 << 29,
                 cmd_depth=16 if few else 4, rsp_depth=32 if few else 4, max_reads=32 if few else 4,
                 max_writes=16 if few else 8, wdat_depth=4 if few else (2 if hbm_clock == "sys" else 4),
-                axi_regs=True, rsp_regs=True)
+                axi_regs=True, rsp_regs=True, chan_regs=not few)
             self.hostmem  = WideAXI(host_bytes//dw, dw=dw, ports=1, channels=1, axi_dw=512, version="axi4",
                 cd="pcie", hazards=True, max_reads=pcie_tags, max_writes=32, rsp_depth=64, address_width=64,
                 track_writes=True, axi_regs=True)
