@@ -501,6 +501,30 @@ read_verilog [list $name/top.v $name/hbm_wrap.v $name/pcie_wrap.v]
 synth_design -top top -part $part -flatten_hierarchy rebuilt
 stage $name synthesized
 read_xdc $name/clock.xdc
+# The PCIe core's 512-bit interface next to its hard block: a pblock of the hard block's clock
+# region and the ones around it (run gh-47509283107: 776 endpoints from the 500 MHz core clock to
+# the interface's 250 MHz registers failed by up to 0.291 ns, 96% of it routing). The regions from
+# the hard block's site; without it, no pblock (the log says why).
+set f [open $name/ip_props.txt a]
+if {[catch {
+  set hb [lindex [get_cells -hier -filter {REF_NAME =~ PCIE4CE4*}] 0]
+  set site [get_property LOC $hb]
+  if {$site eq ""} { error "hard block $hb has no LOC" }
+  set cr [get_clock_regions -of_objects [get_sites $site]]
+  regexp {X(\\d+)Y(\\d+)} $cr - cx cy
+  set regions {}
+  foreach dx {-1 0 1} { foreach dy {-1 0 1} {
+    set r [get_clock_regions -quiet X[expr {$cx + $dx}]Y[expr {$cy + $dy}]]
+    if {[llength $r]} { lappend regions $r }
+  } }
+  set core [get_cells -hier -filter {NAME =~ pcie_wrap/ip/inst/pcie4c_ip_i && IS_PRIMITIVE == 0}]
+  if {![llength $core] || ![llength $regions]} { error "no core cell ($core) or regions ($regions)" }
+  create_pblock pb_pcie_core
+  add_cells_to_pblock pb_pcie_core $core
+  resize_pblock pb_pcie_core -add $regions
+  puts $f "PBLOCK pb_pcie_core: $core on $regions (hard block $hb at $site, region $cr)"
+} err]} { puts $f "PBLOCK none: $err" }
+close $f
 # A debug hub some IP brings (the HBM's XSDB, if the property above is refused): its clock, the
 # 100 MHz init_clk after its buffer (opt_design stops on a hub without a clock: run gh-47260199983).
 if {[llength [get_debug_cores -quiet dbg_hub]]} {
