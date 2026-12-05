@@ -530,6 +530,18 @@ report_utilization -file $name/util.rpt
 report_timing_summary -max_paths 10 -file $name/timing.rpt
 report_timing -max_paths 1 -nworst 1 -sort_by slack -file $name/worst.rpt
 report_clock_interaction -file $name/clocks.rpt
+# Every failing endpoint (its worst path), and the count per clock and destination cell, so a
+# run that fails says where all of it fails (run gh-47484777317: 3006 endpoints on sys, 10 shown).
+report_timing -max_paths 5000 -nworst 1 -slack_lesser_than 0 -sort_by slack -file $name/failing.rpt
+set f [open $name/failing_summary.txt w]
+set per [dict create]
+foreach p [get_timing_paths -max_paths 5000 -nworst 1 -slack_lesser_than 0] {
+  set c [get_property ENDPOINT_CLOCK $p]
+  set e [get_cells -quiet -of_objects [get_property ENDPOINT_PIN $p]]
+  dict incr per "$c [regsub -all {[0-9]+} [get_property NAME $e] N]"
+}
+dict for {k n} $per { puts $f "$n $k" }
+close $f
 puts "DONE $name"
 """
 
