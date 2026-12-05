@@ -504,7 +504,8 @@ read_xdc $name/clock.xdc
 # The PCIe core's 512-bit interface next to its hard block: a pblock of the hard block's clock
 # region and the ones around it (run gh-47509283107: 776 endpoints from the 500 MHz core clock to
 # the interface's 250 MHz registers failed by up to 0.291 ns, 96% of it routing). The regions from
-# the hard block's site; without it, no pblock (the log says why).
+# the hard block's site, as CLOCKREGION_XnYm ranges (a region's own name, XnYm, is refused: run
+# gh-47527012005); without it, no pblock (the log says why).
 set f [open $name/ip_props.txt a]
 if {[catch {
   set hb [lindex [get_cells -hier -filter {REF_NAME =~ PCIE4CE4*}] 0]
@@ -515,7 +516,7 @@ if {[catch {
   set regions {}
   foreach dx {-1 0 1} { foreach dy {-1 0 1} {
     set r [get_clock_regions -quiet X[expr {$cx + $dx}]Y[expr {$cy + $dy}]]
-    if {[llength $r]} { lappend regions $r }
+    if {[llength $r]} { lappend regions "CLOCKREGION_$r:CLOCKREGION_$r" }
   } }
   set core [get_cells -hier -filter {NAME =~ pcie_wrap/ip/inst/pcie4c_ip_i && IS_PRIMITIVE == 0}]
   if {![llength $core] || ![llength $regions]} { error "no core cell ($core) or regions ($regions)" }
