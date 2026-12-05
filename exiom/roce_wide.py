@@ -1088,12 +1088,17 @@ class FabricRoCEWide(LiteXModule):
                 NextState("IDLE")
             )
         )
+        # The packet's length first (pk, from rleft: long), then the page table's address from
+        # registers only (run gh-47509283107: rleft through pk to the address, 19 levels).
         fsm.act("READ-NEXT",
-            pva.eq(cva), pmr.eq(cmr), plen.eq(pk),
             NextValue(clen, pk),
             NextState("READ-NEXT-2")
         )
-        fsm.act("READ-NEXT-2",    # The page table's address registered (clen is pk now).
+        fsm.act("READ-NEXT-2",
+            pva.eq(cva), pmr.eq(cmr), plen.eq(clen),
+            NextState("READ-NEXT-3")
+        )
+        fsm.act("READ-NEXT-3",    # The page table's address registered.
             pva.eq(cva), pmr.eq(cmr), plen.eq(clen),
             NextState("READ-CHECK")
         )
