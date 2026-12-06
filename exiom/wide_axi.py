@@ -409,7 +409,9 @@ class WideAXI(LiteXModule):
         # Answers: from the group of the read at the head of the order, through a register, to its
         # port.
         o   = order.source
-        out = stream.Buffer([("data", 8*dw), ("port", pb)], pipe_valid=True)
+        # With ``rsp_regs`` the ports' ready registered too: the users' ready does not reach the
+        # merge (the users may sit in another SLR of the chip).
+        out = stream.Buffer([("data", 8*dw), ("port", pb)], pipe_valid=True, pipe_ready=rsp_regs)
         self.submodules += out
         take = Signal()
         self.comb += [

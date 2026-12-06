@@ -37,7 +37,10 @@ BOARDS = {
     "u55c": {"part": "xcvu47p-fsvh2892-2-e",
              "cmacs": [("CMACE4_X0Y3", "X0Y24~X0Y27", "AD42"), ("CMACE4_X0Y4", "X0Y28~X0Y31", "AB42")],
              # PCIe x16 (AMD's U55C board files): block, reference clock pin, PERST# pin.
-             "pcie": ("PCIE4C_X1Y1", "AR15", "BF41")},
+             "pcie": ("PCIE4C_X1Y1", "AR15", "BF41"),
+             # SLRs (run gh-47544176618, util.rpt): the CMACs' GTs in SLR1, the HBM and the PCIe
+             # x16 in SLR0.
+             "slrs": {"eth": "SLR1", "mem": "SLR0"}},
     "any":  {"part": "xcvu47p-fsvh2892-2-e", "cmacs": []},
 }
 
@@ -48,6 +51,8 @@ CONFIGS = {
     "roce64_390":  (64,  390.625),
     "eth128_195":  (128, 195.3125),
     "chip128_195": (128, 195.3125),
+    # The same chip, each clock's logic in the SLR of the hard blocks it works with (CHIP_TCL).
+    "chip128_195_slr": (128, 195.3125),
 }
 
 def is_eth(name):
@@ -531,6 +536,26 @@ if {[catch {
   puts $f "PBLOCK pb_pcie_core: $core on $regions (hard block $hb at $site, region $cr)"
 } err]} { puts $f "PBLOCK none: $err" }
 close $f
+# The memory adapters next to the HBM and the PCIe hard block, the rest of sys's logic next to the
+# CMACs (``*_slr`` configurations: the SLRs and the cells' names from board.tcl, ``slr_cells``).
+# Run gh-47544176618: each of the worst sys paths went SLR1 -> SLR0 -> SLR1, 4.6 ns of routing in
+# a 5.12 ns period. The two sides meet at the adapters' ports, a register each way on each side.
+if {[info exists slr_eth]} {
+  set f [open $name/ip_props.txt a]
+  if {[catch {
+    foreach {pb slr pats} [list pb_slr_mem $slr_mem $slr_mem_cells pb_slr_eth $slr_eth $slr_eth_cells] {
+      set cells [get_cells -quiet -filter {IS_PRIMITIVE && PRIMITIVE_GROUP != IO && PRIMITIVE_GROUP != CLOCK} $pats]
+      if {![llength $cells]} { error "$pb: no cells" }
+      set hist [dict create]
+      foreach g [get_property PRIMITIVE_GROUP $cells] { dict incr hist $g }
+      create_pblock $pb
+      resize_pblock $pb -add $slr
+      add_cells_to_pblock $pb $cells
+      puts $f "SLR $pb on $slr: [llength $cells] cells from [llength $pats] patterns ($hist)"
+    }
+  } err]} { puts $f "SLR none: $err" }
+  close $f
+}
 # A debug hub some IP brings (the HBM's XSDB, if the property above is refused): its clock, the
 # 100 MHz init_clk after its buffer (opt_design stops on a hub without a clock: run gh-47260199983).
 if {[llength [get_debug_cores -quiet dbg_hub]]} {
@@ -551,6 +576,7 @@ stage $name placed
 report_timing_summary -max_paths 10 -file $name/placed_timing.rpt
 report_design_analysis -congestion -file $name/placed_congestion.rpt
 report_utilization -hierarchical -hierarchical_depth 3 -file $name/placed_util_hier.rpt
+if {[llength [get_pblocks -quiet]]} { report_utilization -pblocks [get_pblocks] -file $name/placed_util_pblocks.rpt }
 phys_opt_design
 stage $name phys-opt
 route_design
@@ -579,6 +605,57 @@ dict for {k n} $src { puts $f "$n $k" }
 close $f
 puts "DONE $name"
 """
+
+# The two sides of the chip's SLR plan (``*_slr``): the memory adapters (WideAXI of the HBM and of
+# the PCIe, next to their hard blocks) and the rest of sys's logic (next to the CMACs), by the
+# names of the generated Verilog: registers by their module's prefix; a memory and a MultiReg
+# (named without a prefix) by the prefix of the signals they connect to.
+SLR_MEM = ("hbm_", "hostmem_")
+SLR_ETH = ("roce_", "host_", "eth_", "lpool_", "arbiter_", "fabricrocewide", "fabrichost", "localpool")
+
+def slr_cells(verilog):
+    """Cell name patterns of Vivado's netlist, (memory side, network side)."""
+    import re
+    def side(names):
+        for n in names:
+            if n.startswith(SLR_MEM): return 0
+        for n in names:
+            if n.startswith(SLR_ETH): return 1
+        return None
+    pats = [[p + "*" for p in SLR_MEM], [p + "*" for p in SLR_ETH]]
+    ident = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+    # Memories: the signals in the lines of their block.
+    for m in re.finditer(r"// Memory (\w+):.*?\n(.*?)(?=\n// Memory |\nendmodule)", verilog, re.S):
+        name, body = m.group(1), m.group(2)
+        s = side([n for n in ident.findall(body) if not n.startswith(name)])
+        if s is not None:
+            pats[s] += [f"{name}_reg*", f"{name}_dat*"]
+    # MultiRegs: chains of xilinxmultiregimplN, and the signals at their ends.
+    links = {}
+    def link(a, b):
+        links.setdefault(a, set()).add(b)
+        links.setdefault(b, set()).add(a)
+    for a, b in re.findall(r"(xilinxmultiregimpl\w+)\s*<=\s*([^;]+);", verilog):
+        for n in ident.findall(b): link(a, n)
+    for a, b in re.findall(r"assign\s+(\w+)\s*=\s*([^;]*xilinxmultiregimpl[^;]*);", verilog):
+        for n in ident.findall(b): link(a, n)
+    seen = set()
+    for start in [n for n in links if n.startswith("xilinxmultiregimpl")]:
+        if start in seen: continue
+        chain, ends, todo = [], [], [start]
+        while todo:
+            n = todo.pop()
+            if n in seen: continue
+            seen.add(n)
+            if n.startswith("xilinxmultiregimpl"):
+                chain.append(n)
+                todo += links.get(n, ())
+            else:
+                ends.append(n)
+        s = side(ends)
+        if s is not None:
+            pats[s] += [f"{n}_reg*" for n in chain]
+    return pats
 
 def write(out, names, board="u55c"):
     from resources import RoCEWideTop, write_verilog
@@ -611,6 +688,12 @@ def write(out, names, board="u55c"):
                         " ".join(f"{{{site} {gts}}}" for site, gts, pin in BOARDS[board]["cmacs"]) + "}\n")
                 if "pcie" in BOARDS[board]:
                     f.write(f"set pcie_site {BOARDS[board]['pcie'][0]}\n")
+                if name.endswith("_slr") and "slrs" in BOARDS[board]:
+                    slrs = BOARDS[board]["slrs"]
+                    with open(os.path.join(out, name, "top.v")) as v:
+                        mem, eth = slr_cells(v.read())
+                    f.write(f"set slr_eth {slrs['eth']}\nset slr_mem {slrs['mem']}\n"
+                            f"set slr_eth_cells {{{' '.join(eth)}}}\nset slr_mem_cells {{{' '.join(mem)}}}\n")
         else:
             write_verilog(RoCEWideTop(dw=dw), os.path.join(out, name, "top.v"))
             with open(os.path.join(out, name, "clock.xdc"), "w") as f:
