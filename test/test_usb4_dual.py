@@ -338,5 +338,46 @@ class PlanCommands(unittest.TestCase):
         self.assertEqual(p.st["soak"]["qps"], 8)
 
 
+
+class Performance(unittest.TestCase):
+    def test_figures(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        for c, s in J.DIRS:
+            lab = J.label(c, s)
+            rows = acceptance([1, 16])
+            for r in rows:
+                if r.get("test") == "read":
+                    r["mib_s"] = float(r["qps"] * 10 + r["size"] / (1 << 20))
+            run(d / c / "reports" / f"T02-{lab}", rows=rows)
+            write_jsonl(d / c / "reports" / f"T02-{lab}" / "hot_short.jsonl",
+                        [dict(test="read", qps=16, size=16 << 20, mib_s=170.0, p99_ms=9),
+                         dict(test="hot_attempt", attempt=1, status="PASS")])
+        (d / "survey.json").write_text(json.dumps({"rtt_A_to_B": "rtt min/avg/max = 0.1/0.2/0.3 ms",
+                                                   "A": {"text": "mtu 1500\nactive_mtu: 1024"}}))
+        perf = J.judge(d)["performance"]
+        self.assertEqual(perf["AtoB"]["peak"]["qps"], 16)
+        self.assertEqual(perf["AtoB"]["peak"]["size"], 16 << 20)
+        self.assertEqual(len(perf["AtoB"]["best_per_size"]), 7)
+        self.assertEqual(perf["AtoB"]["qp16_16mib_repeats"][0], dict(set="hot_short", attempts=1, passes=1,
+                                                                     mib_s=[170.0], p99_ms=[9]))
+        self.assertEqual(perf["AtoB"]["cache"]["test"], "cache")
+        self.assertIn("0.1/0.2/0.3", perf["link"]["survey"]["rtt_A_to_B"])
+
+    def test_no_soak(self):
+        td = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, td)
+        hosts = {"mode": "dual", "hosts": {h: {"ssh": ["ssh", h], "net": "t0", "dev": "rxet0", "ip": f"10.0.0.{i}",
+                                                "package": "~/p"} for i, h in enumerate("AB")}}
+        (td / "h.json").write_text(json.dumps(hosts))
+        fake = FakeSSH()
+        p = P.Plan(td / "h.json", td / "out", soak_hours=0, runner=fake)
+        p.run()
+        self.assertFalse(any("xusb4-soak" in c for _, c, _ in fake.calls))
+        steps = J.jsonl(p.out / "steps.jsonl")
+        self.assertTrue(any(s["step"] == "T05" and s["phase"] == "skipped" for s in steps))
+        self.assertEqual(J.judge(p.out)["T05"]["note"], "not asked in this run")
+
+
 if __name__ == "__main__":
     unittest.main()

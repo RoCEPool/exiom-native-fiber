@@ -32,7 +32,7 @@ survey*.json, hosts.json and summary.json (judge.py: T01..T05).
     T03    from the T01 runs: foreign QP rejected, abrupt client exit, leases zero, QP/CQ/MR/PD and
            the server's FDs back to their baseline, a new client reads
     T04    each way, the server's PID and instance ID kept
-    T05    A->B, the highest QP level T02 found stable, --soak-hours (as systemd units: it outlives
+    T05    (unless --soak-hours 0) A->B, the highest QP level T02 found stable, --soak-hours (as systemd units: it outlives
            this program; `soak-status`, `soak-finish` later), trend samples both ends
 
     python3 -m bench.usb4_dual.plan run --hosts hosts.json --out DIR [--soak-hours 24]
@@ -421,7 +421,10 @@ class Plan:
         for c, s in J.DIRS:
             self.guard(f"T04-{J.label(c, s)}", self.t04, c, s)
             progress()
-        self.guard("T05", self.start_soak)
+        if self.soak_hours > 0:
+            self.guard("T05", self.start_soak)
+        else:
+            self.step("T05", "skipped", note="not asked (--soak-hours 0)")
         self.collect()
         progress()
         return True
@@ -434,8 +437,8 @@ def main(argv=None):
     p.add_argument("--out", required=True)
     p.add_argument("--soak-hours", type=float, default=24.0)
     a = p.parse_args(argv)
-    if not 0 < a.soak_hours <= 24:
-        p.error("--soak-hours: 0..24")
+    if not 0 <= a.soak_hours <= 24:
+        p.error("--soak-hours: 0 (no soak) .. 24")
     plan = Plan(a.hosts, a.out, a.soak_hours)
     if a.what == "run":
         return 0 if plan.run() else 1
