@@ -196,6 +196,8 @@ def judge(plain):
     soak = next((x for x in steps if x.get("step") == "T05" and x.get("phase") == "start"), None)
     if not soak:
         res["T05"] = dict(result="NOT RUN")
+        if any(x.get("step") == "T05" and x.get("phase") == "skipped" for x in steps):
+            res["T05"]["note"] = "not asked in this run"
     else:
         lab = soak["direction"]
         d = run_dir(plain, lab[0], "T05-" + lab)
@@ -217,7 +219,50 @@ def judge(plain):
                                             worst=max(lat) if lat else None),
                           client_fds=dict(first=fds[0] if fds else None, last=fds[-1] if fds else None),
                           end=end)
+    res["performance"] = performance(plain)
     return res
+
+
+def performance(plain):
+    """The figures that matter to SEFS pool offload over the link, per direction: READ throughput
+    and latency per block size and QP count (the T02 matrix), the 16 QP x 16 MiB repeats, the
+    cache's leases, the T01 single-QP figures, the link (RTT, MTU, RXE MTU)."""
+    plain = Path(plain)
+    out = {}
+    for c, s in DIRS:
+        lab = label(c, s)
+        rows = [r for r in jsonl(run_dir(plain, c, f"T02-{lab}") / "hardware.log") if r.get("test") == "read"]
+        cells = sorted(({k: r.get(k) for k in ("size", "qps", "mib_s", "p50_ms", "p95_ms", "p99_ms", "operations",
+                                                "status")} for r in rows), key=lambda r: (r["size"] or 0, r["qps"] or 0))
+        peak = max((r for r in cells if r.get("mib_s")), key=lambda r: r["mib_s"], default=None)
+        per_size = {}
+        for r in cells:
+            best = per_size.get(r["size"])
+            if r.get("mib_s") and (best is None or r["mib_s"] > best["mib_s"]):
+                per_size[r["size"]] = r
+        hot = []
+        for f in ("hot_short.jsonl", "hot_sustain.jsonl"):
+            reads = [r for r in jsonl(run_dir(plain, c, f"T02-{lab}") / f) if r.get("test") == "read"]
+            attempts = [r for r in jsonl(run_dir(plain, c, f"T02-{lab}") / f) if r.get("test") == "hot_attempt"]
+            hot.append(dict(set=f.split(".")[0], attempts=len(attempts),
+                            passes=sum(a.get("status") == "PASS" for a in attempts),
+                            mib_s=[r.get("mib_s") for r in reads], p99_ms=[r.get("p99_ms") for r in reads]))
+        cache = next((r for r in jsonl(run_dir(plain, c, f"T02-{lab}") / "hardware.log") if r.get("test") == "cache"), None)
+        t01 = [r for r in jsonl(run_dir(plain, c, f"T01-{lab}") / "hardware.log") if r.get("test") == "read"]
+        out[lab] = dict(peak=peak, best_per_size=list(per_size.values()), matrix=cells, qp16_16mib_repeats=hot,
+                        cache=cache, t01_single_qp=[{k: r.get(k) for k in ("size", "mib_s", "p50_ms", "p99_ms")}
+                                                    for r in t01])
+    link = {}
+    for name in ("survey", "survey-mtu"):
+        try:
+            sv = json.loads((plain / f"{name}.json").read_text())
+            link[name] = dict(rtt_A_to_B=sv.get("rtt_A_to_B"),
+                              mtu={h: [ln.strip() for ln in sv[h]["text"].splitlines() if "mtu" in ln][:3]
+                                   for h in ("A", "B") if h in sv})
+        except (OSError, ValueError, KeyError):
+            pass
+    out["link"] = link
+    return out
 
 
 def main(argv=None):
