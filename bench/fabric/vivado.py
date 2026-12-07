@@ -51,7 +51,7 @@ CONFIGS = {
     "roce64_390":  (64,  390.625),
     "eth128_195":  (128, 195.3125),
     "chip128_195": (128, 195.3125),
-    # The same chip, each clock's logic in the SLR of the hard blocks it works with (CHIP_TCL).
+    # The same chip, the memory adapters in the SLR of the HBM and the PCIe (CHIP_TCL).
     "chip128_195_slr": (128, 195.3125),
 }
 
@@ -536,15 +536,15 @@ if {[catch {
   puts $f "PBLOCK pb_pcie_core: $core on $regions (hard block $hb at $site, region $cr)"
 } err]} { puts $f "PBLOCK none: $err" }
 close $f
-# The memory adapters next to the HBM and the PCIe hard block, the rest of sys's logic next to the
-# CMACs (``*_slr`` configurations: the SLRs and the cells' names from board.tcl, ``slr_cells``).
-# Run gh-47544176618: each of the worst sys paths went SLR1 -> SLR0 -> SLR1, 4.6 ns of routing in
-# a 5.12 ns period. The two sides meet at the adapters' ports, a register each way on each side.
-if {[info exists slr_eth]} {
+# The memory adapters in a pblock of the SLR of the HBM and the PCIe hard block (``*_slr``
+# configurations: the SLR and the cells' names from board.tcl, ``slr_cells``); the rest is placed
+# freely. Runs gh-47544176618 and gh-47596866724: nearly every failing path of sys, hbm and
+# pcie_clk crossed SLR1 -> SLR0 -> SLR1. The adapters' ports are registered both ways.
+if {[info exists slr_mem]} {
   set f [open $name/ip_props.txt a]
   if {[catch {
-    foreach {pb slr pats} [list pb_slr_mem $slr_mem $slr_mem_cells pb_slr_eth $slr_eth $slr_eth_cells] {
-      set cells [get_cells -quiet -filter {IS_PRIMITIVE && PRIMITIVE_GROUP != IO && PRIMITIVE_GROUP != CLOCK} $pats]
+    foreach {pb slr pats} [list pb_slr_mem $slr_mem $slr_mem_cells] {
+      set cells [get_cells -quiet -filter {IS_PRIMITIVE && PRIMITIVE_GROUP != "I/O" && PRIMITIVE_GROUP != CLOCK} $pats]
       if {![llength $cells]} { error "$pb: no cells" }
       set hist [dict create]
       foreach g [get_property PRIMITIVE_GROUP $cells] { dict incr hist $g }
@@ -576,7 +576,11 @@ stage $name placed
 report_timing_summary -max_paths 10 -file $name/placed_timing.rpt
 report_design_analysis -congestion -file $name/placed_congestion.rpt
 report_utilization -hierarchical -hierarchical_depth 3 -file $name/placed_util_hier.rpt
-if {[llength [get_pblocks -quiet]]} { report_utilization -pblocks [get_pblocks] -file $name/placed_util_pblocks.rpt }
+# One pblock per call (run gh-47596866724: a list stopped the run after placement).
+# A report that fails is logged, never the end of the run.
+foreach pb [get_pblocks -quiet] {
+  if {[catch {report_utilization -pblocks $pb -append -file $name/placed_util_pblocks.rpt} err]} { puts "report $pb: $err" }
+}
 phys_opt_design
 stage $name phys-opt
 route_design
@@ -692,8 +696,10 @@ def write(out, names, board="u55c"):
                     slrs = BOARDS[board]["slrs"]
                     with open(os.path.join(out, name, "top.v")) as v:
                         mem, eth = slr_cells(v.read())
-                    f.write(f"set slr_eth {slrs['eth']}\nset slr_mem {slrs['mem']}\n"
-                            f"set slr_eth_cells {{{' '.join(eth)}}}\nset slr_mem_cells {{{' '.join(mem)}}}\n")
+                    # The memory side only (run gh-47596866724, after placement: with the network side
+                    # in a pblock of SLR1 too, the RoCE target's own paths went to -0.793 ns; with
+                    # the memory side alone, hbm +0.208 ns and the PCIe core to pcie_clk +0.391 ns).
+                    f.write(f"set slr_mem {slrs['mem']}\nset slr_mem_cells {{{' '.join(mem)}}}\n")
         else:
             write_verilog(RoCEWideTop(dw=dw), os.path.join(out, name, "top.v"))
             with open(os.path.join(out, name, "clock.xdc"), "w") as f:
