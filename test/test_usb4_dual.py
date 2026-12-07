@@ -302,6 +302,10 @@ class PlanCommands(unittest.TestCase):
         self.assertTrue(serves and all("--mode usb4 --net thunderbolt0 --dev rxeusb4" in c for c in serves))
         self.assertTrue(any("install.sh --mode usb4" in c and "--qps 1 " in c for c in cmds))
         self.assertTrue(any("hot_repeat.py" in c and "--mode usb4" in c for c in cmds))
+        self.assertTrue(any("hot_repeat.py" in c and "--matrix" in c for c in cmds))
+        self.assertEqual(sorted(f.name for f in (p.out / "link_state").iterdir()),
+                         sorted(f"T04-{lab}-{ph}-{h}.txt" for lab in ("AtoB", "BtoA") for ph in ("before", "after")
+                                for h in "AB"))
         # T04: the package's own cable test, interactive, at the client host; no ip link.
         t04 = [(h, c) for h, c, i in fake.calls if i]
         self.assertEqual([h for h, _ in t04], ["hostA", "hostB"])
@@ -377,6 +381,101 @@ class Performance(unittest.TestCase):
         steps = J.jsonl(p.out / "steps.jsonl")
         self.assertTrue(any(s["step"] == "T05" and s["phase"] == "skipped" for s in steps))
         self.assertEqual(J.judge(p.out)["T05"]["note"], "not asked in this run")
+
+
+class HotRepeatMain(unittest.TestCase):
+    """hot_repeat.main() against stand-ins of the package's modules."""
+
+    def run_main(self, argv, fail=None):
+        import io
+        import types
+        from contextlib import redirect_stdout
+        written = {}
+
+        class Client:
+            def __init__(self, native, peer):
+                pass
+
+            def rpc(self, **r):
+                return {"leases": 0, "instance_id": "abc"} if r["op"] == "status" else {}
+
+            def write(self, name, data):
+                if len(data) > 16 << 20:
+                    raise OSError("invalid length")
+                written[name] = bytes(data)
+
+            def read(self, name, off, n):
+                return written[name][off:off + n]
+
+            failing = False
+
+            def move(self, *a):
+                if self.failing:
+                    raise OSError("timed out waiting for completion")
+
+            def close(self):
+                pass
+
+        def run_reads(args, native, name, data, qps, size, until=None):
+            c = Client(None, None)
+            c.failing = bool(fail and (qps, size) == fail)
+            c.move()
+            print(json.dumps(dict(test="read", status="PASS", qps=qps, size=size, mib_s=1.0)))
+
+        ha = types.SimpleNamespace(SIZES=SIZES, run_reads=run_reads, wait_baseline=lambda c, n: {"leases": 0})
+        mods = {"hardware_acceptance": ha, "native_endpoint": types.SimpleNamespace(Client=Client, Native=lambda *a: None),
+                "usb4_pool": types.SimpleNamespace(check=lambda *a: None)}
+        saved = {k: sys.modules.get(k) for k in mods}
+        sys.modules.update(mods)
+        try:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = hot_repeat.main(["--local", "10.0.0.1", "--peer", "10.0.0.2", "--net", "t0", "--dev", "rxet0"] + argv)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+        rows = [json.loads(x) for x in out.getvalue().splitlines() if x.startswith("{")]
+        return code, rows, written
+
+    def test_matrix_goes_on_after_a_failure(self):
+        code, rows, written = self.run_main(["--matrix"], fail=(16, 1 << 20))
+        attempts = [r for r in rows if r["test"] == "hot_attempt"]
+        self.assertEqual(len(attempts), 35)
+        bad = [r for r in attempts if r["status"] == "FAIL"]
+        self.assertEqual([(r["qps"], r["size"], r["phase"]) for r in bad], [(16, 1 << 20, "transfer")])
+        self.assertEqual(code, 1)
+        self.assertEqual([len(v) for v in written.values()], [16 << 20])   # One 16 MiB fixture, accepted.
+
+    def test_repeats(self):
+        code, rows, _ = self.run_main(["--repeats", "3"])
+        self.assertEqual(code, 0)
+        self.assertEqual([(r["qps"], r["size"]) for r in rows if r["test"] == "hot_attempt"], [(16, 16 << 20)] * 3)
+
+
+class MatrixFallback(unittest.TestCase):
+    def test_harness_matrix_when_the_package_stopped(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        for c, s in J.DIRS:
+            lab = J.label(c, s)
+            run(d / c / "reports" / f"T02-{lab}", status="FAIL",
+                rows=[dict(test="write_readback", status="PASS", size=z) for z in SIZES])
+            rows = []
+            for z in SIZES:
+                for q in (1, 2, 4, 8, 16):
+                    rows.append(dict(test="read", status="PASS", qps=q, size=z, mib_s=10.0))
+                    rows.append(dict(test="hot_attempt", status="PASS", qps=q, size=z))
+            rows[-1] = dict(test="hot_attempt", status="FAIL", qps=16, size=16 << 20, phase="transfer", error="t")
+            del rows[-2]
+            write_jsonl(d / c / "reports" / f"T02-{lab}" / "matrix.jsonl", rows)
+        v = J.judge(d)
+        self.assertEqual(v["T02"]["matrix"]["AtoB"]["source"], "hot_repeat --matrix")
+        self.assertEqual(v["T02"]["matrix"]["AtoB"]["failed_cells"][0]["phase"], "transfer")
+        self.assertEqual(v["T02"]["highest_stable_qps"], 8)
+        self.assertEqual(v["performance"]["AtoB"]["peak"]["mib_s"], 10.0)
 
 
 if __name__ == "__main__":

@@ -111,7 +111,16 @@ def judge(plain):
         lab = label(c, s)
         d = run_dir(plain, c, f"T02-{lab}")
         rows = [r for r in jsonl(d / "hardware.log") if r.get("test") == "read"]
-        matrix[lab] = dict(status=hardware_status(d),
+        source = "package"
+        if not rows:
+            # The package's acceptance stopped before its matrix: the matrix of hot_repeat --matrix
+            # (the package's reads, each cell on its own).
+            rows = [r for r in jsonl(d / "matrix.jsonl") if r.get("test") == "read"]
+            source = "hot_repeat --matrix" if rows else "none"
+        matrix[lab] = dict(status=hardware_status(d), source=source,
+                           failed_cells=[{k: r.get(k) for k in ("qps", "size", "phase", "error")}
+                                         for r in jsonl(d / "matrix.jsonl")
+                                         if r.get("test") == "hot_attempt" and r.get("status") != "PASS"],
                            cells=[{k: r.get(k) for k in ("qps", "size", "operations", "mib_s", "p50_ms", "p95_ms",
                                                          "p99_ms", "status")} for r in rows])
         hot[lab] = [r for f in ("hot_short.jsonl", "hot_sustain.jsonl") for r in jsonl(d / f)
@@ -231,7 +240,8 @@ def performance(plain):
     out = {}
     for c, s in DIRS:
         lab = label(c, s)
-        rows = [r for r in jsonl(run_dir(plain, c, f"T02-{lab}") / "hardware.log") if r.get("test") == "read"]
+        rows = [r for r in jsonl(run_dir(plain, c, f"T02-{lab}") / "hardware.log") if r.get("test") == "read"] \
+            or [r for r in jsonl(run_dir(plain, c, f"T02-{lab}") / "matrix.jsonl") if r.get("test") == "read"]
         cells = sorted(({k: r.get(k) for k in ("size", "qps", "mib_s", "p50_ms", "p95_ms", "p99_ms", "operations",
                                                 "status")} for r in rows), key=lambda r: (r["size"] or 0, r["qps"] or 0))
         peak = max((r for r in cells if r.get("mib_s")), key=lambda r: r["mib_s"], default=None)
