@@ -16,6 +16,11 @@ native_endpoint from there) against a fixture server started with --fixture-writ
 
     hot_repeat.py --local A --peer B --net t0 --dev rxet0 --repeats 5 --sustain-seconds 0
     hot_repeat.py ... --repeats 3 --sustain-seconds 60
+    hot_repeat.py ... --matrix        # every block size x QP count once, as the package's matrix
+
+The reads are the package's own (hardware_acceptance.run_reads, over its one 16 MiB fixture file as
+in the package's matrix); unlike the package's acceptance run, a failure is recorded and the next
+attempt runs.
 
 One JSON line per attempt (and one for the set-up and one summary) on stdout.
 """
@@ -120,6 +125,8 @@ def main(argv=None):
     p.add_argument("--sustain-seconds", type=float, default=0,
                    help="0: the package's own load (buffers x 2 reads a QP); else read for this long")
     p.add_argument("--attempt-timeout", type=float, default=600)
+    p.add_argument("--matrix", action="store_true",
+                   help="each block size (4 KiB..16 MiB) x QP count (1..16) once, instead of --repeats of one")
     a = p.parse_args(argv)
 
     import hardware_acceptance as ha
@@ -135,24 +142,29 @@ def main(argv=None):
     if baseline["leases"]:
         raise SystemExit("the fixture server is in use (leases outstanding)")
     name = f"hot-{uuid.uuid4().hex}"
-    data = bytearray(random.Random(a.size).randbytes(max(a.size, a.size * 2)))
+    # One 16 MiB fixture, as the package's matrix (the server's longest file: twice that is refused
+    # as "invalid length", run gh-47842026655).
+    data = bytearray(random.Random(ha.SIZES[-1]).randbytes(ha.SIZES[-1]))
     conn.write(name, data)
     if conn.read(name, 0, a.size) != bytes(data[:a.size]):
         raise SystemExit("set-up write/readback mismatch")
     emit(test="hot_setup", status="PASS", file=name, bytes=len(data), instance_id=baseline.get("instance_id"),
          qps=a.qps, size=a.size, buffers=a.buffers, sustain_seconds=a.sustain_seconds)
     failures = 0
-    for attempt in range(1, a.repeats + 1):
+    loads = ([(q, z) for z in ha.SIZES for q in (1, 2, 4, 8, 16)] if a.matrix
+             else [(a.qps, a.size)] * a.repeats)
+    attempt = 0
+    for attempt, (qps, size) in enumerate(loads, 1):
         phases.reset()
         started = time.time()
-        row = dict(test="hot_attempt", attempt=attempt, qps=a.qps, size=a.size, sustain_seconds=a.sustain_seconds,
+        row = dict(test="hot_attempt", attempt=attempt, qps=qps, size=size, sustain_seconds=a.sustain_seconds,
                    started=started)
         result = {}
 
         def body():
             until = time.monotonic() + a.sustain_seconds if a.sustain_seconds else None
             try:
-                ha.run_reads(a, native, name, data, a.qps, a.size, until=until)
+                ha.run_reads(a, native, name, data, qps, size, until=until)
                 phases.set("release")
                 ha.wait_baseline(conn, baseline["leases"])
                 result["ok"] = True

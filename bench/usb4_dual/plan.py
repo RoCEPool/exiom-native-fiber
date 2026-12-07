@@ -292,6 +292,10 @@ class Plan:
         code2 = self.client(c, f"{hot} --repeats 3 --sustain-seconds 60 > {out}/hot_sustain.jsonl 2> {out}/hot_sustain.err",
                             timeout=3600)
         self.step(f"T02-{lab}", "hot-sustain", exit=code2)
+        # The whole matrix once more through the package's reads, on even when the package's own
+        # acceptance run stops at its first failure before the matrix (run gh-47842026655).
+        code3 = self.client(c, f"{hot} --matrix > {out}/matrix.jsonl 2> {out}/matrix.err", timeout=4 * 3600)
+        self.step(f"T02-{lab}", "matrix-harness", exit=code3)
         self.snapshot(f"T02-{lab}-after", s, unit)
         self.step(f"T02-{lab}", "end", server_pid_after=self.server_pid(s, unit))
         self.unserve(s, unit, f"T02-{lab}")
@@ -301,6 +305,7 @@ class Plan:
         unit, pid = self.serve(s, f"T04-{lab}")
         self.snapshot(f"T04-{lab}-before", s, unit)
         jsonl = f"{self.hdir(c)}/reports/T04-{lab}.jsonl"
+        self.link_state(f"T04-{lab}-before")
         if self.mode == "dual":
             method = "ip link down/up of the client's test interface (Ethernet/RXE equivalent of a cable cycle)"
             self.step(f"T04-{lab}", "start", server_pid=pid, method=method)
@@ -318,9 +323,24 @@ class Plan:
                         timeout=900, interactive=True)
             code = r.returncode
         after = self.server_pid(s, unit)
+        self.link_state(f"T04-{lab}-after")
         self.snapshot(f"T04-{lab}-after", s, unit)
         self.step(f"T04-{lab}", "end", exit=code, server_pid_before=pid, server_pid_after=after, method=method)
         self.unserve(s, unit, f"T04-{lab}")
+
+    def link_state(self, tag):
+        """Both ends' link as RDMA sees it: RXE port and GIDs, addresses, routes, neighbours, a ping,
+        the kernel's last lines (run gh-47842026655: after the client's link cycled, no new RDMA
+        connection was established in either direction)."""
+        for host in HOSTS:
+            x, p = self.h[host], self.h[self.peer(host)]
+            r = self.sh(host, f"date -u +%FT%TZ; rdma link show; ibv_devinfo -v -d {x['dev']} | grep -E 'state|GID'; "
+                        f"cat /sys/class/infiniband/{x['dev']}/node_desc; ip -br addr show {x['net']}; "
+                        f"ip route show dev {x['net']}; ip neigh show dev {x['net']}; "
+                        f"ping -c 3 -W 1 -I {x['net']} {p['ip']} | tail -2; sudo dmesg | tail -25", timeout=120)
+            d = self.out / "link_state"
+            d.mkdir(exist_ok=True)
+            (d / f"{tag}-{host}.txt").write_text(r.stdout + r.stderr)
 
     # T05.
 
@@ -402,7 +422,7 @@ class Plan:
             t.start()
         for t in threads:
             t.join()
-        ok = all(self.preflight(h) for h in HOSTS)
+        ok = all([self.preflight(h) for h in HOSTS])      # Both checked, whatever the first says.
         self.survey("survey")
         self.step("prep", "end", preflight=ok)
         progress()
