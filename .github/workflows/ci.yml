@@ -70,3 +70,37 @@ jobs:
       # Test
       - name: Run Tests
         run: python3 -m pytest -v
+
+  # Functional regression against the whole chip's golden baseline (bench/fabric/golden): the
+  # bandwidth bench's four cases on real memory, no data error and no goodput loss beyond 2 %.
+  golden-bench:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.9
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+          cache: "pip"
+          cache-dependency-path: "setup.py"
+
+      - name: Install Python dependencies
+        run: |
+          python3 -m pip install setuptools pytest
+
+      - name: Install LiteX
+        run: |
+          wget https://raw.githubusercontent.com/enjoy-digital/litex/master/litex_setup.py
+          python3 litex_setup.py --clone-depth=1 init install --user
+
+      - name: Install Project
+        run: python3 setup.py develop --user
+
+      - name: Bench against the golden baseline
+        run: python3 bench/fabric/golden.py bench --run | tee golden_bench.txt
+
+      - name: Result
+        if: always()
+        run: echo "::notice title=golden bench::$(tail -1 golden_bench.txt 2>/dev/null || echo 'no result')"

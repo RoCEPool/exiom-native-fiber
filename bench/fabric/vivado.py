@@ -720,11 +720,32 @@ def write(out, names, board="u55c"):
     os.chmod(os.path.join(out, "run.sh"), 0o755)
 
 def parse_timing(text):
-    """WNS, TNS, failing endpoints of the design (report_timing_summary), or None."""
-    m = re.search(r"WNS\(ns\)\s+TNS\(ns\)\s+TNS Failing Endpoints.*?\n\s*-+.*?\n\s*(\S+)\s+(\S+)\s+(\S+)", text, re.S)
+    """Setup (WNS, TNS, failing endpoints), hold (WHS, THS, failing) and pulse width (WPWS) of the
+    design (report_timing_summary), or None."""
+    m = re.search(r"WNS\(ns\)\s+TNS\(ns\)\s+TNS Failing Endpoints.*?\n\s*-+.*?\n\s*(\S+)\s+(\S+)\s+(\S+)\s+(\S+)"
+                  r"(?:\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+))?", text, re.S)
     if not m:
         return None
-    return {"wns": float(m.group(1)), "tns": float(m.group(2)), "failing": int(m.group(3))}
+    r = {"wns": float(m.group(1)), "tns": float(m.group(2)), "failing": int(m.group(3))}
+    if m.group(5) is not None:
+        try:
+            r.update(whs=float(m.group(5)), ths=float(m.group(6)), hold_failing=int(m.group(7)), wpws=float(m.group(9)))
+        except ValueError:
+            pass
+    return r
+
+def parse_inter(text):
+    """Setup WNS of the paths between two clocks (the Inter Clock Table), "from -> to": WNS."""
+    m = re.search(r"\| Inter Clock Table.*?\n-+\n\n.*?\n\s*-+.*?\n(.*?)\n\n", text, re.S)
+    inter = {}
+    for line in (m.group(1).splitlines() if m else []):
+        f = line.split()
+        if len(f) >= 3:
+            try:
+                inter[f"{f[0]} -> {f[1]}"] = float(f[2])
+            except ValueError:
+                pass
+    return inter
 
 def parse_clocks(text):
     """WNS of each clock with paths inside it (the Intra Clock Table of report_timing_summary)."""
@@ -772,10 +793,11 @@ def parse(out):
             # may be in another clock).
             clocks = parse_clocks(read("timing.rpt") or read("synth_timing.rpt"))
             r["clocks"] = clocks
+            r["inter_clocks"] = parse_inter(read("timing.rpt") or read("synth_timing.rpt"))
             sys_wns = clocks.get("sys_clk", timing["wns"])
             r["sys_wns"] = sys_wns
             r["fmax_mhz"] = round(1000/(period - sys_wns), 1)
-            r["met"] = timing["wns"] >= 0
+            r["met"] = timing["wns"] >= 0 and timing.get("whs", 0) >= 0
             r["gbps"] = round(min(r["fmax_mhz"], mhz)*1e6*dw*8/1e9, 1)
         r.update(parse_util(read("util.rpt") or read("synth_util.rpt")))
         r["worst"] = parse_worst(read("worst.rpt"))
