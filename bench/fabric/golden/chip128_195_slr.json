@@ -3,7 +3,6 @@
  "frozen": "2026-12-08",
  "identity": {
   "exiom_commit": "dd8966ef672380dbf2c3970bd2e704ed494cca19",
-  "tag": "golden/chip128_195_slr",
   "configuration": "chip128_195_slr",
   "board": "u55c",
   "part": "xcvu47p-fsvh2892-2-e",
