@@ -9,8 +9,8 @@
 """The whole chip's golden baseline, and the incremental regression of a change against it.
 
 The baseline (golden/chip128_195_slr.json) is the first whole chip that met every timing
-constraint: commit dd8966e, configuration chip128_195_slr, Vivado 2025.2, AWS run gh-47734981385
-(tag golden/chip128_195_slr). Every later change is checked against it, both ways:
+constraint: commit dd8966e, configuration chip128_195_slr, Vivado 2025.2, AWS run gh-47734981385.
+Every later change is checked against it, both ways:
 
     golden.py bench  [--run]               # functional: the bandwidth bench's cases (no Vivado)
     golden.py timing --results results.json  # timing: a Vivado run of the whole chip (vivado.py --parse)
