@@ -1,0 +1,127 @@
+{
+ "name": "chip128_195_slr golden baseline",
+ "frozen": "2026-12-08",
+ "identity": {
+  "exiom_commit": "dd8966ef672380dbf2c3970bd2e704ed494cca19",
+  "tag": "golden/chip128_195_slr",
+  "configuration": "chip128_195_slr",
+  "board": "u55c",
+  "part": "xcvu47p-fsvh2892-2-e",
+  "vivado": "2025.2 (SW Build 6299465, Nov 14 2025)",
+  "ami": "ami-0f424e3aa3667a284 (FPGA Developer AMI (Ubuntu) 1.19.4)",
+  "instance": "r6i.2xlarge",
+  "region": "us-east-2",
+  "run": "gh-47734981385",
+  "reports": "RoCEPool/rocepool-fs branch aws-results/gh-47734981385"
+ },
+ "timing": {
+  "stage": "routed",
+  "target_mhz": 195.3125,
+  "wns": 0.041,
+  "tns": 0.0,
+  "failing": 0,
+  "whs": 0.01,
+  "ths": 0.0,
+  "hold_failing": 0,
+  "wpws": 0.0,
+  "sys_wns": 0.057,
+  "fmax_mhz": 197.5,
+  "met": true
+ },
+ "clocks": {
+  "GTYE4_CHANNEL_TXOUTCLKPCS[0]_2": 2.05,
+  "GTYE4_CHANNEL_TXOUTCLKPCS[1]_2": 2.195,
+  "GTYE4_CHANNEL_TXOUTCLKPCS[2]_2": 1.813,
+  "GTYE4_CHANNEL_TXOUTCLKPCS[3]_2": 1.999,
+  "rxoutclk_out[0]_2": 1.469,
+  "txoutclk_out[0]_2": 0.2,
+  "GTYE4_CHANNEL_TXOUTCLKPCS[0]_3": 1.868,
+  "GTYE4_CHANNEL_TXOUTCLKPCS[1]_3": 2.174,
+  "GTYE4_CHANNEL_TXOUTCLKPCS[2]_3": 2.027,
+  "GTYE4_CHANNEL_TXOUTCLKPCS[3]_3": 2.189,
+  "rxoutclk_out[0]_3": 1.22,
+  "txoutclk_out[0]_3": 0.159,
+  "hbm_clk": 0.041,
+  "init_clk": 4.301,
+  "pcie_ref": 5.93,
+  "txoutclk_out[0]_4": 0.055,
+  "pcie_clk": 0.047,
+  "pcie_qdma_pcie4c_ip_gt_top_i_n_1079": 0.0,
+  "pipe_clk": 0.049,
+  "pcie_wrap/ip/inst/pcie4c_ip_i/inst/pcie_qdma_pcie4c_ip_gt_top_i/diablo_gt.diablo_gt_phy_wrapper/gt_wizard.gtwizard_top_i/pcie_qdma_pcie4c_ip_gt_i/inst/gen_gtwizard_gtye4_top.pcie_qdma_pcie4c_ip_gt_gtwizard_gtye4_inst/gen_gtwizard_gtye4.gen_cpll_cal_gtye4.gen_cpll_cal_inst[15].gen_inst_cpll_cal.gtwizard_ultrascale_v1_7_22_gtye4_cpll_cal_inst/gtwizard_ultrascale_v1_7_22_gtye4_cpll_cal_tx_i/bufg_gt_txoutclkmon_inst/O": 6.832,
+  "pcie_wrap/ip/inst/pcie4c_ip_i/inst/pcie_qdma_pcie4c_ip_gt_top_i/diablo_gt.diablo_gt_phy_wrapper/phy_clk_i/bufg_gt_intclk/O": 997.917,
+  "sys_clk": 0.057
+ },
+ "inter_clocks": {
+  "pcie_wrap/ip/inst/pcie4c_ip_i/inst/pcie_qdma_pcie4c_ip_gt_top_i/diablo_gt.diablo_gt_phy_wrapper/phy_clk_i/bufg_gt_intclk/O -> pcie_ref": 8.729,
+  "pcie_clk -> txoutclk_out[0]_4": 0.096,
+  "pipe_clk -> txoutclk_out[0]_4": 0.055,
+  "txoutclk_out[0]_4 -> pcie_clk": 0.141,
+  "pipe_clk -> pcie_clk": 2.637,
+  "txoutclk_out[0]_4 -> pipe_clk": 1.039,
+  "pcie_clk -> pipe_clk": 2.726
+ },
+ "utilization": {
+  "LUT": 242968.0,
+  "FF": 470158.0,
+  "LUTRAM": 57884.0,
+  "BRAM": 236.0
+ },
+ "bench": {
+  "command": "python3 bench/u55c_emu/bandwidth.py <args>",
+  "cases": {
+   "write": {
+    "args": "--memory real --case write",
+    "goodput_gbps": 196.02,
+    "errors": {
+     "read_data": 0,
+     "write_data": 0,
+     "bad_frames": 0,
+     "remote_naks": 0,
+     "dma": 0
+    },
+    "retransmits": 0,
+    "timeouts": 0
+   },
+   "read": {
+    "args": "--memory real --case read",
+    "goodput_gbps": 190.87,
+    "errors": {
+     "read_data": 0,
+     "write_data": 0,
+     "bad_frames": 0,
+     "remote_naks": 0,
+     "dma": 0
+    },
+    "retransmits": 19,
+    "timeouts": 3
+   },
+   "mixed": {
+    "args": "--memory real --case mixed",
+    "goodput_gbps": 205.93,
+    "errors": {
+     "read_data": 0,
+     "write_data": 0,
+     "bad_frames": 0,
+     "remote_naks": 0,
+     "dma": 0
+    },
+    "retransmits": 728,
+    "timeouts": 11
+   },
+   "write_miss_1pct": {
+    "args": "--memory real --case write --miss-ratio 0.01",
+    "goodput_gbps": 193.84,
+    "errors": {
+     "read_data": 0,
+     "write_data": 0,
+     "bad_frames": 0,
+     "remote_naks": 0,
+     "dma": 0
+    },
+    "retransmits": 63,
+    "timeouts": 0
+   }
+  }
+ }
+}
