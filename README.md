@@ -4,6 +4,10 @@ An FPGA memory pool over native fiber. FPGA nodes linked by their own transceive
 address space. GPU servers read and write it as a RoCEv2 target, through the commodity RDMA
 network cards they already have.
 
+The aim is an open memory pool node for small and mid-size GPU clusters: commodity 25G to 100G
+network cards and ordinary memory modules, giving the architecture of purpose-built memory fabrics
+at a fraction of their entry cost.
+
 ```
  GPU server -- RDMA NIC ==(RoCEv2, Ethernet)==+
  GPU server -- RDMA NIC ==(RoCEv2, Ethernet)==+==> eXiom node <==(fiber)==> eXiom node <==> ...
