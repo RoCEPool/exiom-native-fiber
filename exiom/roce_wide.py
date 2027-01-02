@@ -843,7 +843,6 @@ class FabricRoCEWide(LiteXModule):
         turn    = Signal()   # A packet was taken: a response packet next, if any.
         step_ok = Signal()   # Room for a response packet (transmit queue, mover).
         self.comb += [
-            rc_any.eq(reduce(or_, [rc[0]["v"][i] for i in range(qps)])),
             step_ok.eq(jobs.sink.ready & txq.sink.ready),
         ]
         # The first queue pair with a context after rr, rr itself last: the lowest one above rr
@@ -868,6 +867,10 @@ class FabricRoCEWide(LiteXModule):
         abv_v, abv_i = lowest([contexts[i] & above[i] for i in range(qps)])
         any_r = Signal(qp_bits); abv_r = Signal(qp_bits); abv_any = Signal(); one = Signal()
         self.sync += [any_r.eq(any_i), abv_r.eq(abv_i), abv_any.eq(abv_v), one.eq(any_v)]
+        # A context somewhere, a cycle later (the OR of every queue pair's flag is as deep as
+        # their number is large): IDLE may go to RSTEP for a context just gone (RSTEP comes back)
+        # or see a new one a cycle late.
+        self.comb += rc_any.eq(one)
         self.comb += sel.eq(Mux(abv_any, abv_r, Mux(one, any_r, rr)))
         self.sync += sel_r.eq(sel)
 
