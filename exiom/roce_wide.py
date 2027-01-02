@@ -166,25 +166,12 @@ class FabricRoCEWide(LiteXModule):
         qp_pd    = QTable(8,  "qp_pd")
         qp_psn0  = QTable(24, "qp_psn0")   # The expected PSN the configuration gave.
         # Written by the processing. The expected PSN and the MSN are also set by the
-        # configuration (to its PSN, to 0): a flag per queue pair says the configuration's value
-        # holds, until the processing writes the table.
-        t_epsn   = QTable(24, "qp_epsn")
-        t_msn    = QTable(24, "qp_msn")
-        fresh_e  = table(qps, 1, "qp_fresh_epsn")
-        fresh_m  = table(qps, 1, "qp_fresh_msn")
-        class Fresh:
-            def __init__(view, tbl, fresh, first):
-                view.tbl, view.fresh, view.first = tbl, fresh, first
-            def __getitem__(view, index):
-                return Mux(view.fresh[index], view.first(index), view.tbl[index])
-            def wr(view, index, value):
-                return view.tbl.wr(index, value)
-        qp_epsn  = Fresh(t_epsn, fresh_e, lambda index: qp_psn0[index])
-        qp_msn   = Fresh(t_msn,  fresh_m, lambda index: 0)
-        self.sync += [
-            If(t_epsn.wp.we, fresh_e[t_epsn.wp.adr].eq(0)),
-            If(t_msn.wp.we,  fresh_m[t_msn.wp.adr].eq(0)),
-        ]
+        # configuration (to its PSN, to 0): it marks the queue pair (``qp_fresh``), and the
+        # processing writes them itself before the first packet of a queue pair so marked
+        # (state QP-INIT), as the one writer of these tables.
+        qp_epsn  = QTable(24, "qp_epsn")
+        qp_msn   = QTable(24, "qp_msn")
+        qp_fresh = table(qps, 1, "qp_fresh")
         qp_wva   = QTable(64, "qp_wva")
         qp_wleft = QTable(32, "qp_wleft")
         qp_wmr   = QTable(mr_bits, "qp_wmr")
@@ -203,8 +190,6 @@ class FabricRoCEWide(LiteXModule):
         self.sync += [
             If(qp_cfg.we,
                 qp_valid[qp_cfg.index].eq(qp_cfg.valid),
-                fresh_e[qp_cfg.index].eq(1),
-                fresh_m[qp_cfg.index].eq(1),
                 qp_nak[qp_cfg.index].eq(0),
                 qp_wact[qp_cfg.index].eq(0),
                 rc[0]["v"][qp_cfg.index].eq(0),
@@ -881,8 +866,22 @@ class FabricRoCEWide(LiteXModule):
             )
         )
         fsm.act("CHECK",
-            NextState("DECIDE")
+            If(qok & qp_fresh[q], NextState("QP-INIT")).Else(NextState("DECIDE"))
         )
+        # A queue pair configured since its last packet: its PSN and MSN from the configuration.
+        qp_init = Signal()
+        fsm.act("QP-INIT",
+            qp_init.eq(1),
+            *qp_epsn.wr(q, qp_psn0[q]),
+            *qp_msn.wr(q, 0),
+            NextState("CHECK")
+        )
+        # The configuration after the processing: a queue pair configured in that very cycle
+        # stays marked.
+        self.sync += [
+            If(qp_init, qp_fresh[q].eq(0)),
+            If(qp_cfg.we, qp_fresh[qp_cfg.index].eq(1)),
+        ]
         self.comb += defer.eq(qok & rc[0]["v"][q] & ~(rd & inorder & ~rc[1]["v"][q]))
         def rc_push(k, qi, psn, msn):
             c = rc[k]
