@@ -838,12 +838,30 @@ class FabricRoCEWide(LiteXModule):
         self.comb += [
             rc_any.eq(reduce(or_, [rc[0]["v"][i] for i in range(qps)])),
             step_ok.eq(jobs.sink.ready & txq.sink.ready),
-            sel.eq(rr),
-            # The first queue pair with a context after rr, rr itself last: the lowest one above
-            # rr if any, else the lowest one (the later statements win: the lowest index last).
-            *[If(rc[0]["v"][i], sel.eq(i)) for i in reversed(range(qps))],
-            *[If(rc[0]["v"][i] & (rr < i), sel.eq(i)) for i in reversed(range(1, qps))],
         ]
+        # The first queue pair with a context after rr, rr itself last: the lowest one above rr
+        # if any, else the lowest one. Two trees (their depth the logarithm of the number of
+        # queue pairs) into registers, then the choice into sel_r: two cycles after the contexts.
+        # RSTEP goes back to IDLE when the queue pair chosen has none (any more, or yet).
+        def lowest(bits):
+            """(any, index) of the lowest bit set."""
+            if len(bits) == 1:
+                return bits[0], Constant(0, 1)
+            half = len(bits)//2
+            lv, li = lowest(bits[:half])
+            hv, hi = lowest(bits[half:])
+            v, i = Signal(), Signal(max(1, (len(bits) - 1).bit_length()))
+            upper = (hi | half) if (half & (half - 1)) == 0 and len(bits) - half <= half else (hi + half)
+            self.comb += [v.eq(lv | hv), i.eq(Mux(lv, li, upper))]
+            return v, i
+        contexts = [rc[0]["v"][i] for i in range(qps)]
+        above    = Signal(qps)   # Queue pairs above rr (a cycle after rr).
+        self.sync += above.eq(Cat(*[rr < i for i in range(qps)]))
+        any_v, any_i = lowest(contexts)
+        abv_v, abv_i = lowest([contexts[i] & above[i] for i in range(qps)])
+        any_r = Signal(qp_bits); abv_r = Signal(qp_bits); abv_any = Signal(); one = Signal()
+        self.sync += [any_r.eq(any_i), abv_r.eq(abv_i), abv_any.eq(abv_v), one.eq(any_v)]
+        self.comb += sel.eq(Mux(abv_any, abv_r, Mux(one, any_r, rr)))
         self.sync += sel_r.eq(sel)
 
         self.fsm = fsm = FSM(reset_state="IDLE")
