@@ -27,6 +27,9 @@ jobs:
           # The wide RoCE target alone (64 and 128 bytes per cycle).
           - {nodes: 0,   ports: 0,  hours: false, roce: 64}
           - {nodes: 0,   ports: 0,  hours: false, roce: 128}
+          # The same with more queue pairs (the target alone).
+          - {nodes: 0,   ports: 0,  hours: false, roce: 128, qps: 64}
+          - {nodes: 0,   ports: 0,  hours: false, roce: 128, qps: 256}
           - {nodes: 32,  ports: 8,  hours: false}
           # About two hours each: only when started by hand.
           - {nodes: 128, ports: 9,  hours: true}
@@ -64,7 +67,7 @@ jobs:
         run: |
           yosys -V
           if [ -n "${{ matrix.roce }}" ]; then
-            python3 bench/fabric/resources.py --roce-wide ${{ matrix.roce }} \
+            python3 bench/fabric/resources.py --roce-wide ${{ matrix.roce }} --qps ${{ matrix.qps || 16 }} \
               --markdown build/fabric_resources.md --json build/fabric_resources.json
           else
             python3 bench/fabric/resources.py --nodes ${{ matrix.nodes }} --ports ${{ matrix.ports }} \
@@ -83,6 +86,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: fabric-resources-${{ matrix.nodes }}-nodes-${{ matrix.ports }}-ports${{ matrix.roce && format('-roce{0}', matrix.roce) || '' }}
+          name: fabric-resources-${{ matrix.nodes }}-nodes-${{ matrix.ports }}-ports${{ matrix.roce && format('-roce{0}', matrix.roce) || '' }}${{ matrix.qps && format('-qps{0}', matrix.qps) || '' }}
           path: build/fabric_resources.*
           if-no-files-found: ignore

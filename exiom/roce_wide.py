@@ -134,23 +134,64 @@ class FabricRoCEWide(LiteXModule):
         # ------------------------
         def table(n, bits, name):
             return Array(Signal(bits, name=f"{name}{i}") for i in range(n))
+        # Queue pairs. A flag (one bit) is a register per queue pair. A field of several bits is
+        # a table in distributed RAM (``QTable``): read at once at any index, as a register would
+        # be, with a depth of logic that does not grow with the number of queue pairs as a
+        # multiplexer of registers does; one write a cycle, so a table has one writer: the
+        # configuration (t_*) or the processing below (one state at a time).
+        class QTable:
+            def __init__(table, bits, name):
+                table.mem = Memory(bits, max(2, qps), name=name)
+                table.wp  = table.mem.get_port(write_capable=True, async_read=True)
+                self.specials += table.mem, table.wp
+                table.ports = {}
+            def __getitem__(table, index):
+                if id(index) not in table.ports:
+                    port = table.mem.get_port(async_read=True)
+                    self.specials += port
+                    self.comb += port.adr.eq(index)
+                    table.ports[id(index)] = (index, port.dat_r)
+                return table.ports[id(index)][1]
+            def wr(table, index, value):
+                """Statements (combinatorial) writing ``value`` at ``index`` at the end of the cycle."""
+                return [table.wp.we.eq(1), table.wp.adr.eq(index), table.wp.dat_w.eq(value)]
         qp_valid = table(qps, 1,  "qp_valid")
-        qp_dqpn  = table(qps, 24, "qp_dqpn")
-        qp_mac   = table(qps, 48, "qp_mac")
-        qp_ip    = table(qps, 32, "qp_ip")
-        qp_sport = table(qps, 16, "qp_sport")
-        qp_epsn  = table(qps, 24, "qp_epsn")
-        qp_pd    = table(qps, 8,  "qp_pd")
-        qp_msn   = table(qps, 24, "qp_msn")
         qp_nak   = table(qps, 1,  "qp_nak")
         qp_wact  = table(qps, 1,  "qp_wact")
-        qp_wva   = table(qps, 64, "qp_wva")
-        qp_wleft = table(qps, 32, "qp_wleft")
-        qp_wmr   = table(qps, mr_bits, "qp_wmr")
+        # Written by the configuration.
+        qp_dqpn  = QTable(24, "qp_dqpn")
+        qp_mac   = QTable(48, "qp_mac")
+        qp_ip    = QTable(32, "qp_ip")
+        qp_sport = QTable(16, "qp_sport")
+        qp_pd    = QTable(8,  "qp_pd")
+        qp_psn0  = QTable(24, "qp_psn0")   # The expected PSN the configuration gave.
+        # Written by the processing. The expected PSN and the MSN are also set by the
+        # configuration (to its PSN, to 0): a flag per queue pair says the configuration's value
+        # holds, until the processing writes the table.
+        t_epsn   = QTable(24, "qp_epsn")
+        t_msn    = QTable(24, "qp_msn")
+        fresh_e  = table(qps, 1, "qp_fresh_epsn")
+        fresh_m  = table(qps, 1, "qp_fresh_msn")
+        class Fresh:
+            def __init__(view, tbl, fresh, first):
+                view.tbl, view.fresh, view.first = tbl, fresh, first
+            def __getitem__(view, index):
+                return Mux(view.fresh[index], view.first(index), view.tbl[index])
+            def wr(view, index, value):
+                return view.tbl.wr(index, value)
+        qp_epsn  = Fresh(t_epsn, fresh_e, lambda index: qp_psn0[index])
+        qp_msn   = Fresh(t_msn,  fresh_m, lambda index: 0)
+        self.sync += [
+            If(t_epsn.wp.we, fresh_e[t_epsn.wp.adr].eq(0)),
+            If(t_msn.wp.we,  fresh_m[t_msn.wp.adr].eq(0)),
+        ]
+        qp_wva   = QTable(64, "qp_wva")
+        qp_wleft = QTable(32, "qp_wleft")
+        qp_wmr   = QTable(mr_bits, "qp_wmr")
         # READ contexts: 0 being answered, 1 the next one (per queue pair).
-        rc = [dict(v=table(qps, 1, f"rc{k}_v"), va=table(qps, 64, f"rc{k}_va"), mr=table(qps, mr_bits, f"rc{k}_mr"),
-                   left=table(qps, 32, f"rc{k}_left"), psn=table(qps, 24, f"rc{k}_psn"),
-                   msn=table(qps, 24, f"rc{k}_msn"), first=table(qps, 1, f"rc{k}_first")) for k in range(2)]
+        rc = [dict(v=table(qps, 1, f"rc{k}_v"), va=QTable(64, f"rc{k}_va"), mr=QTable(mr_bits, f"rc{k}_mr"),
+                   left=QTable(32, f"rc{k}_left"), psn=QTable(24, f"rc{k}_psn"),
+                   msn=QTable(24, f"rc{k}_msn"), first=table(qps, 1, f"rc{k}_first")) for k in range(2)]
         rc_missed = table(qps, 1, "rc_missed")   # The miss of the READ answered is reported.
         mr_valid  = table(mrs, 1,  "mr_valid")
         mr_rkey   = table(mrs, 32, "mr_rkey")
@@ -162,13 +203,8 @@ class FabricRoCEWide(LiteXModule):
         self.sync += [
             If(qp_cfg.we,
                 qp_valid[qp_cfg.index].eq(qp_cfg.valid),
-                qp_dqpn[qp_cfg.index].eq(qp_cfg.dqpn),
-                qp_mac[qp_cfg.index].eq(qp_cfg.mac),
-                qp_ip[qp_cfg.index].eq(qp_cfg.ip),
-                qp_sport[qp_cfg.index].eq(qp_cfg.sport),
-                qp_epsn[qp_cfg.index].eq(qp_cfg.epsn),
-                qp_pd[qp_cfg.index].eq(qp_cfg.pd),
-                qp_msn[qp_cfg.index].eq(0),
+                fresh_e[qp_cfg.index].eq(1),
+                fresh_m[qp_cfg.index].eq(1),
                 qp_nak[qp_cfg.index].eq(0),
                 qp_wact[qp_cfg.index].eq(0),
                 rc[0]["v"][qp_cfg.index].eq(0),
@@ -185,6 +221,12 @@ class FabricRoCEWide(LiteXModule):
                 mr_pd[mr_cfg.index].eq(mr_cfg.pd),
             ),
         ]
+
+        self.comb += If(qp_cfg.we,
+            *qp_dqpn.wr(qp_cfg.index, qp_cfg.dqpn), *qp_mac.wr(qp_cfg.index, qp_cfg.mac),
+            *qp_ip.wr(qp_cfg.index, qp_cfg.ip), *qp_sport.wr(qp_cfg.index, qp_cfg.sport),
+            *qp_pd.wr(qp_cfg.index, qp_cfg.pd), *qp_psn0.wr(qp_cfg.index, qp_cfg.epsn),
+        )
 
         # Page table: two read ports (the two pages a packet can touch).
         pt    = Memory(abits + 1, pt_entries)
@@ -742,21 +784,21 @@ class FabricRoCEWide(LiteXModule):
         def nak(syndrome, psn, msn):
             return [NextValue(naks, naks + 1)] + send(ROCE_ACK, psn, 1, syndrome, msn)
         def fatal(syndrome, psn, next_psn, qi):
-            return [NextValue(qp_epsn[qi], next_psn), NextValue(qp_wact[qi], 0)] + nak(syndrome, psn, qp_msn[qi])
+            return [*qp_epsn.wr(qi, next_psn), NextValue(qp_wact[qi], 0)] + nak(syndrome, psn, qp_msn[qi])
 
         # End of a write packet: its queue pair (the data is placed, or is being placed by the mover).
         def write_book():
             return [
-                NextValue(qp_epsn[cq], psn1),
+                *qp_epsn.wr(cq, psn1),
                 If(w_first | w_middle,
                     NextValue(qp_wact[cq], 1),
-                    NextValue(qp_wva[cq], cva + clen),
-                    NextValue(qp_wmr[cq], cmr),
-                    NextValue(qp_wleft[cq], Mux(w_first, e.dlen, qp_wleft[cq]) - clen)
+                    *qp_wva.wr(cq, cva + clen),
+                    *qp_wmr.wr(cq, cmr),
+                    *qp_wleft.wr(cq, Mux(w_first, e.dlen, qp_wleft[cq]) - clen)
                 ).Else(
                     NextValue(qp_wact[cq], 0),
-                    NextValue(qp_wleft[cq], 0),
-                    NextValue(qp_msn[cq], qp_msn[cq] + 1),
+                    *qp_wleft.wr(cq, 0),
+                    *qp_msn.wr(cq, qp_msn[cq] + 1),
                     NextValue(writes, writes + 1)
                 ),
             ]
@@ -812,9 +854,10 @@ class FabricRoCEWide(LiteXModule):
             rc_any.eq(reduce(or_, [rc[0]["v"][i] for i in range(qps)])),
             step_ok.eq(jobs.sink.ready & txq.sink.ready),
             sel.eq(rr),
-            # The first queue pair with a context after rr (the later statements win: the nearest last).
-            Case(rr, {r: [If(rc[0]["v"][(r + 1 + k) % qps], sel.eq((r + 1 + k) % qps)) for k in reversed(range(qps))]
-                      for r in range(qps)}),
+            # The first queue pair with a context after rr, rr itself last: the lowest one above
+            # rr if any, else the lowest one (the later statements win: the lowest index last).
+            *[If(rc[0]["v"][i], sel.eq(i)) for i in reversed(range(qps))],
+            *[If(rc[0]["v"][i] & (rr < i), sel.eq(i)) for i in reversed(range(1, qps))],
         ]
         self.sync += sel_r.eq(sel)
 
@@ -843,8 +886,8 @@ class FabricRoCEWide(LiteXModule):
         self.comb += defer.eq(qok & rc[0]["v"][q] & ~(rd & inorder & ~rc[1]["v"][q]))
         def rc_push(k, qi, psn, msn):
             c = rc[k]
-            return [NextValue(c["v"][qi], 1), NextValue(c["va"][qi], e.va), NextValue(c["mr"][qi], hit),
-                NextValue(c["left"][qi], e.dlen), NextValue(c["psn"][qi], psn), NextValue(c["msn"][qi], msn),
+            return [NextValue(c["v"][qi], 1), *c["va"].wr(qi, e.va), *c["mr"].wr(qi, hit),
+                *c["left"].wr(qi, e.dlen), *c["psn"].wr(qi, psn), *c["msn"].wr(qi, msn),
                 NextValue(c["first"][qi], 1)]
         fsm.act("DECIDE",
             If(e.valid & defer,
@@ -889,8 +932,8 @@ class FabricRoCEWide(LiteXModule):
                         ).Elif(~mr_ok_rd,
                             *fatal(ROCE_NAK_ACCESS, e.psn, psnn, q)
                         ).Else(
-                            NextValue(qp_msn[q], qp_msn[q] + 1),
-                            NextValue(qp_epsn[q], psnn),
+                            *qp_msn.wr(q, qp_msn[q] + 1),
+                            *qp_epsn.wr(q, psnn),
                             NextValue(reads, reads + 1),
                             If(~rc[0]["v"][q], *rc_push(0, q, e.psn, qp_msn[q] + 1)
                             ).Else(*rc_push(1, q, e.psn, qp_msn[q] + 1)),
@@ -903,7 +946,7 @@ class FabricRoCEWide(LiteXModule):
                             *fatal(ROCE_NAK_ACCESS, e.psn, psn1, q)
                         ).Else(
                             NextValue(cva, e.va), NextValue(cmr, hit), NextValue(clen, pay),
-                            NextValue(qp_wleft[q], e.dlen), NextValue(sh_rx, 1),
+                            *qp_wleft.wr(q, e.dlen), NextValue(sh_rx, 1),
                             NextValue(rnext, (ROCE_HEADER_RETH >> dbits) + 1),
                             If(pay == 0, NextState("WRITE-DONE")).Else(NextState("WRITE-ADDR"))
                         )
@@ -1142,12 +1185,13 @@ class FabricRoCEWide(LiteXModule):
             NextValue(rc_missed[cq], 0),
             If(lastr,
                 # The next READ of the queue pair (if any) becomes the one answered.
-                *[NextValue(rc[0][f][cq], rc[1][f][cq]) for f in ("v", "va", "mr", "left", "psn", "msn", "first")],
+                *[NextValue(rc[0][f][cq], rc[1][f][cq]) for f in ("v", "first")],
+                *[x for f in ("va", "mr", "left", "psn", "msn") for x in rc[0][f].wr(cq, rc[1][f][cq])],
                 NextValue(rc[1]["v"][cq], 0)
             ).Else(
-                NextValue(rc[0]["va"][cq], cva + clen),
-                NextValue(rc[0]["left"][cq], rleft - clen),
-                NextValue(rc[0]["psn"][cq], rpsn + 1),
+                *rc[0]["va"].wr(cq, cva + clen),
+                *rc[0]["left"].wr(cq, rleft - clen),
+                *rc[0]["psn"].wr(cq, rpsn + 1),
                 NextValue(rc[0]["first"][cq], 0)
             ),
             NextState("IDLE")

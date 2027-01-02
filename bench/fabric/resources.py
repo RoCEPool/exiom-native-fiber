@@ -26,9 +26,10 @@ LUTs and 3456000 flip-flops.
 (exiom/roce_wide.py: 64 or 128 bytes per cycle, 4 KiB MTU, 16 queue pairs, 16 regions, 1024
 page table entries), its memory port, network beats and fabric pool port being the pins; and the
 ICRC engine alone (``WideICRC``: one of the two in the target), both with the XOR form of the
-CRC (the table form is for simulation). The queue pair and region tables
-and the dirty bits are registers here: hundreds of queue pairs need them in block RAM (a
-synthesis with 256 queue pairs and 4096 entries ran out of the memory of the CI runner).
+CRC (the table form is for simulation). ``--qps N``: the target alone with N queue pairs. The
+fields of the queue pairs are tables in distributed RAM, their flags registers; the regions and
+the dirty bits are registers (a synthesis with 256 queue pairs and 4096 entries, all registers,
+ran out of the memory of the CI runner).
 """
 
 import os
@@ -297,15 +298,18 @@ def main():
     parser.add_argument("--json",        default=None,      help="Save results to JSON file.")
     parser.add_argument("--markdown",    default=None,      help="Append the results as a Markdown table to this file.")
     parser.add_argument("--roce-wide",   default=None,      type=int, help="The wide RoCE target instead, bytes per beat (64, 128).")
+    parser.add_argument("--qps",         default=16,        type=int, help="With --roce-wide: queue pairs of the target (other than 16: the target alone).")
     args = parser.parse_args()
 
     results = {}
     rows    = []
     configurations = []
     if args.roce_wide:
-        configurations.append((f"ICRC engine, {args.roce_wide}-byte beats", lambda: ICRCTop(dw=args.roce_wide)))
-        configurations.append((f"RoCE target, {args.roce_wide}-byte beats, 16 QPs", lambda: RoCEWideTop(dw=args.roce_wide)))
-        if args.roce_wide == 128:
+        if args.qps == 16:
+            configurations.append((f"ICRC engine, {args.roce_wide}-byte beats", lambda: ICRCTop(dw=args.roce_wide)))
+        configurations.append((f"RoCE target, {args.roce_wide}-byte beats, {args.qps} QPs",
+            lambda: RoCEWideTop(dw=args.roce_wide, qps=args.qps)))
+        if args.roce_wide == 128 and args.qps == 16:
             configurations.append(("HBM adapter, 3 ports, 4 channels", lambda: WideAXITop("hbm")))
             configurations.append(("HBM adapter, 32 channels in sys", lambda: WideAXITop("hbm32")))
             configurations.append(("HBM channel (450 MHz)", lambda: WideAXITop("engine")))
