@@ -133,7 +133,18 @@ class TestU55CCluster(unittest.TestCase):
             for k, v in keys1.items():
                 self.assertEqual(gpu2.get(k), (v, 0)) # Through memory server 2 (GPU 1's backup).
 
-            # NVMe: everything written so far to the NVMe images.
+            # A READ cut over four queue pairs to memory server 1: the same values, each read
+            # in parts by the target (256 bytes in two parts, the others in four).
+            lanes = Path(g1[0], ms1.tcp, "default", lanes=4)
+            lanes.connect()
+            reads = gpu1.paths[0].request(op="card")["reads"]
+            for k, v in list(keys1.items()) + list(keys2.items()):
+                self.assertEqual(lanes.get(k), v)
+            self.assertEqual(lanes.striped, len(keys1) + len(keys2))
+            self.assertEqual(gpu1.paths[0].request(op="card")["reads"] - reads, 2 + 4*5)
+            self.assertEqual(sum(qp.retransmits for qp in lanes.qps), 0)
+            lanes.disconnect()
+
             for path in (gpu1.paths[0], gpu2.paths[0]):
                 path.request(op="flush")
             card1 = gpu1.paths[0].request(op="card")
