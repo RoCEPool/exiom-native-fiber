@@ -592,9 +592,16 @@ class FabricRoCEWide(LiteXModule):
         diff = Signal(24)
         inorder = Signal()
         dup     = Signal()
-        self.comb += [
-            epsn.eq(qp_epsn[q]),
-            diff.eq(e.psn - epsn),
+        self.comb += diff.eq(e.psn - epsn)
+        # The state of the packet's queue pair, read with q_c into registers (as q): the decision
+        # starts from registers whatever the number of queue pairs. They are those of the queue
+        # pair when DECIDE comes: the packet has been at the head of the queue for two cycles
+        # (IDLE, CHECK), in which the processing writes nothing of a queue pair.
+        msn_q = Signal(24); wva_q = Signal(64); wmr_q = Signal(mr_bits)
+        nak_q = Signal();   rc0_q = Signal();   rc1_q = Signal()
+        self.sync += [
+            epsn.eq(qp_epsn[q_c]), msn_q.eq(qp_msn[q_c]), wva_q.eq(qp_wva[q_c]), wmr_q.eq(qp_wmr[q_c]),
+            nak_q.eq(qp_nak[q_c]), rc0_q.eq(rc[0]["v"][q_c]), rc1_q.eq(rc[1]["v"][q_c]),
         ]
         # Registers too: the queue pair state is the one the decision sees (packets go through
         # IDLE and CHECK before DECIDE, the decision of the packet before being over).
@@ -769,7 +776,7 @@ class FabricRoCEWide(LiteXModule):
         def nak(syndrome, psn, msn):
             return [NextValue(naks, naks + 1)] + send(ROCE_ACK, psn, 1, syndrome, msn)
         def fatal(syndrome, psn, next_psn, qi):
-            return [*qp_epsn.wr(qi, next_psn), NextValue(qp_wact[qi], 0)] + nak(syndrome, psn, qp_msn[qi])
+            return [*qp_epsn.wr(qi, next_psn), NextValue(qp_wact[qi], 0)] + nak(syndrome, psn, msn_q if qi is q else qp_msn[qi])
 
         # End of a write packet: its queue pair (the data is placed, or is being placed by the mover).
         def write_book():
@@ -892,7 +899,7 @@ class FabricRoCEWide(LiteXModule):
             qp_init.eq(1),
             *qp_epsn.wr(q, qp_psn0[q]),
             *qp_msn.wr(q, 0),
-            NextState("CHECK")
+            NextState("IDLE")   # Through IDLE and CHECK again: the registers of the queue pair read again.
         )
         # The configuration after the processing: a queue pair configured in that very cycle
         # stays marked.
@@ -900,7 +907,7 @@ class FabricRoCEWide(LiteXModule):
             If(qp_init, qp_fresh[q].eq(0)),
             If(qp_cfg.we, qp_fresh[qp_cfg.index].eq(1)),
         ]
-        self.comb += defer.eq(qok & rc[0]["v"][q] & ~(rd & inorder & ~rc[1]["v"][q]))
+        self.comb += defer.eq(qok & rc0_q & ~(rd & inorder & ~rc1_q))
         def rc_push(k, qi, psn, msn):
             c = rc[k]
             return [NextValue(c["v"][qi], 1), *c["va"].wr(qi, e.va), *c["mr"].wr(qi, hit),
@@ -922,9 +929,9 @@ class FabricRoCEWide(LiteXModule):
                     NextValue(cq, q),
                     *send(ROCE_CNP, 0, 0, 0, 0, length=16, cnp=1, then=0)
                 ).Elif(~inorder & ~dup,
-                    If(~qp_nak[q],
+                    If(~nak_q,
                         NextValue(qp_nak[q], 1),
-                        *nak(ROCE_NAK_SEQUENCE, epsn, qp_msn[q])
+                        *nak(ROCE_NAK_SEQUENCE, epsn, msn_q)
                     ).Else(
                         NextState("POP")
                     )
@@ -933,11 +940,11 @@ class FabricRoCEWide(LiteXModule):
                     If(rd & aligned & mr_ok_rd & (pay == 0),
                         # Run again (the requester missed responses): from its PSN.
                         NextValue(reads, reads + 1),
-                        *rc_push(0, q, e.psn, qp_msn[q]),
+                        *rc_push(0, q, e.psn, msn_q),
                         NextState("POP")
                     ).Elif(is_write & (w_last | w_only | e.ackreq),
                         NextValue(acks, acks + 1),
-                        *send(ROCE_ACK, epsn - 1, 1, ROCE_SYN_ACK, qp_msn[q])
+                        *send(ROCE_ACK, epsn - 1, 1, ROCE_SYN_ACK, msn_q)
                     ).Else(
                         NextState("POP")
                     )
@@ -949,11 +956,11 @@ class FabricRoCEWide(LiteXModule):
                         ).Elif(~mr_ok_rd,
                             *fatal(ROCE_NAK_ACCESS, e.psn, psnn, q)
                         ).Else(
-                            *qp_msn.wr(q, qp_msn[q] + 1),
+                            *qp_msn.wr(q, msn_q + 1),
                             *qp_epsn.wr(q, psnn),
                             NextValue(reads, reads + 1),
-                            If(~rc[0]["v"][q], *rc_push(0, q, e.psn, qp_msn[q] + 1)
-                            ).Else(*rc_push(1, q, e.psn, qp_msn[q] + 1)),
+                            If(~rc0_q, *rc_push(0, q, e.psn, msn_q + 1)
+                            ).Else(*rc_push(1, q, e.psn, msn_q + 1)),
                             NextState("POP")
                         )
                     ).Elif(w_first | w_only,
@@ -971,7 +978,7 @@ class FabricRoCEWide(LiteXModule):
                         If(bad_next,
                             *fatal(ROCE_NAK_INVALID, e.psn, psn1, q)
                         ).Else(
-                            NextValue(cva, qp_wva[q]), NextValue(cmr, qp_wmr[q]), NextValue(clen, pay),
+                            NextValue(cva, wva_q), NextValue(cmr, wmr_q), NextValue(clen, pay),
                             NextValue(sh_rx, 0),
                             NextValue(rnext, (ROCE_HEADER >> dbits) + 1),
                             NextState("WRITE-ADDR")
