@@ -54,6 +54,9 @@ def scenario():
         ("put", "gpu2", "put:e:3072=01,put:f:512=01"),
         ("cross", "gpu1", "get:e:3072=0,get:f:512=0"),
         ("cross", "gpu2", "get:a:256=0,get:b:1024=0,get:c:4096=0,get:d:12=0"),
+        # The same values over 4 queue pairs to each memory server: c and e in 4 READs, a in 2,
+        # d (12 bytes) in one.
+        ("stripe", "gpu1", "get:c:4096=0,get:e:3072=0,get:a:256=0,get:d:12=0,get@1:c:4096=1", ["--lanes", "4"]),
         ("flush", "gpu1", "flush,card@0,card@1"),
         ("crash", "gpu1", "crash@0"),
         ("crash", "wait_down", "ms1"),
@@ -119,15 +122,16 @@ class Runner:
             time.sleep(1)
         return False
 
-    def gpu(self, step, name, ops):
+    def gpu(self, step, name, ops, extra=()):
         g = self.c["gpus"][name]
-        cmd = [g.get("python", "python3"), "-u", g["node"], "--stage", f"{step}/{name}", "--ops", ops]
+        cmd = [g.get("python", "python3"), "-u", g["node"], "--stage", f"{step}/{name}", "--ops", ops, *extra]
         for path in g["paths"]:
             cmd += ["--path", path]
         line = " ".join(shlex.quote(x) for x in cmd)
         if g.get("remote"): # Through SSH: the remote shell parses the command once more.
             line = shlex.quote(line)
         r = self.sh(g["run"] + " " + line)
+        parts = []
         for line in r.stdout.splitlines():
             try:
                 record = json.loads(line)
@@ -135,6 +139,11 @@ class Runner:
                 record = dict(text=line)
             record.setdefault("stage", f"{step}/{name}")
             self.log(**record)
+            if isinstance(record.get("phases"), dict):
+                parts += [p["parts"] for p in record["phases"].values() if isinstance(p, dict) and "parts" in p]
+        if "--lanes" in extra and max(parts, default=0) < 2:
+            self.log(stage=f"{step}/{name}", error="No get was cut over the lanes.", parts=parts)
+            return False
         if r.stderr.strip():
             self.log(stage=f"{step}/{name}", stderr=r.stderr.strip()[-4000:])
         return r.returncode == 0
@@ -146,7 +155,7 @@ class Runner:
             ready, ok = self.start(name, recovered=False)
             self.log(stage=f"start/{name}", ok=ok, **ready)
             summary.append(dict(step=f"start/{name}", ok=ok, seconds=round(time.monotonic() - t, 1)))
-        for step, who, arg in scenario():
+        for step, who, arg, *extra in scenario():
             t = time.monotonic()
             if who == "wait_down":
                 ok = self.wait_down(arg)
@@ -155,7 +164,7 @@ class Runner:
                 ready, ok = self.start(arg, recovered=True)
                 self.log(stage=f"{step}/{arg}", ok=ok, **ready)
             else:
-                ok = self.gpu(step, who, arg)
+                ok = self.gpu(step, who, arg, *extra)
             summary.append(dict(step=f"{step}/{who if who in self.c['gpus'] else arg}", ok=ok,
                 seconds=round(time.monotonic() - t, 1)))
         passed = all(s["ok"] for s in summary)
