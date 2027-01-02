@@ -182,7 +182,7 @@ class EthTop:
     and what the target gives out (pool requests, misses, counters) goes to one pin through a
     XOR: none of it is constant, so none of the logic goes away. Pins: the GTs, their reference
     clocks, sys_clk, init_clk (100 MHz, the MACs'), rst, cfg_in, obs."""
-    def __new__(cls, dw=128, qps=16, mrs=16, pt_entries=1024, window_bits=32, lines=4096):
+    def __new__(cls, dw=128, qps=256, mrs=16, pt_entries=1024, window_bits=32, lines=4096):
         from functools import reduce
         from operator import xor, or_
         from migen import ClockDomain, ClockDomainsRenamer, Signal, Record, Instance, Cat, Mux
@@ -265,7 +265,7 @@ class ChipTop:
     temperature flag, the PCIe link) goes to one pin through a XOR. Pins: the MACs' GTs and
     reference clocks, the PCIe's lanes, reference clock and reset, sys_clk, init_clk (100 MHz: the
     MACs', the HBM's reference and APB), rst, cfg_in, obs."""
-    def __new__(cls, dw=128, qps=16, mrs=16, pt_entries=1024, hbm_channels=32):
+    def __new__(cls, dw=128, qps=256, mrs=16, pt_entries=1024, hbm_channels=32):
         from functools import reduce
         from operator import xor
         from migen import ClockDomain, Signal, Instance, Cat
