@@ -20,6 +20,7 @@ run on hardware: the result is an estimate to be checked on a board, not a measu
 
     python3 bench/fabric/latency.py            # table
     python3 bench/fabric/latency.py --json out.json
+    python3 bench/fabric/latency.py --stripe 4096,65536   # one READ cut over 1, 2 and 4 ports
 
 Node: first bit of the request at the node's port to the last bit of the response leaving it.
 End to end: the requester posting the READ to its completion, over a cable (``direct``: 3 m of
@@ -86,6 +87,96 @@ def core(path, length, mem_cycles, dw=64):
     run_simulation(dut, generator())
     return marks["first_out"], marks["last_out"], (len(rq) + dw - 1)//dw, (ROCE_HEADER_AETH + length + 4 + dw - 1)//dw
 
+def striped(length, ports, mem_cycles, dw=64, pmtu=4096):
+    """One READ of ``length`` bytes cut in ``ports`` READs, one per queue pair (a queue pair per
+    port), their requests in back to back: the general path answers them interleaved. Returns,
+    per port, the (cycle of the last beat, bytes) of each response frame."""
+    from exiom.pool      import FabricPool
+    from exiom.topology  import two_tier
+    from exiom.wide      import WideMemory, frame_beats
+    from exiom.roce_wide import FabricRoCEWide
+    from test.test_fabric_network   import DUT
+    from test.test_fabric_roce      import MAC, IP, HOST_MAC, HOST_IP, SPORT, QPN, parse_packet
+    from test.test_fabric_roce_wide import WINDOW_BITS, lines_of
+    class StripeDUT(DUT):
+        def __init__(self):
+            DUT.__init__(self, two_tier(2), size=1024)
+            self.pool = FabricPool(self.nodes[0], window_bits=WINDOW_BITS, chunk=16, busy_wait=16)
+            self.wmem = WideMemory(lines_of(dw), dw=dw, ports=2, latency=mem_cycles)
+            self.roce = FabricRoCEWide(self.wmem.ports[0], self.pool, node_id=0, window_bits=WINDOW_BITS,
+                mac=MAC, ip=IP, dw=dw, qpn_base=QPN, qps=4, mrs=4, pt_entries=128, page_bits=12, pmtu=pmtu,
+                cnp_interval=2000, slots=4)
+            self.page = 4096
+    assert length % (ports*dw) == 0
+    dut   = StripeDUT()
+    pages = max(1, (length + 4095)//4096)
+    part  = length//ports
+    out   = {k: [] for k in range(ports)}
+    data  = pattern(pages*4096, salt=2)
+    got   = {k: b"" for k in range(ports)}
+    def generator():
+        roce = dut.roce
+        for i in range(0, len(data), dw):
+            yield dut.wmem.mem[i//dw].eq(int.from_bytes(data[i:i + dw], "little"))
+        yield from configure(dut, [local(1024*i) for i in range(pages)], psn=PSN)
+        for k in range(ports):
+            for name, value in dict(index=k, valid=1, dqpn=HOST_QPN + k, mac=HOST_MAC, ip=HOST_IP, sport=SPORT, epsn=PSN, pd=0).items():
+                yield getattr(roce.qp_cfg, name).eq(value)
+            yield roce.qp_cfg.we.eq(1)
+            yield
+        yield roce.qp_cfg.we.eq(0)
+        for name, value in dict(index=0, valid=1, rkey=RKEY, va=VA, length=pages*4096, access=1, base=0, pd=0).items():
+            yield getattr(roce.mr_cfg, name).eq(value)
+        yield roce.mr_cfg.we.eq(1)
+        yield
+        yield roce.mr_cfg.we.eq(0)
+        yield roce.source.ready.eq(1)
+        yield
+        beats = []
+        for k in range(ports):
+            beats += frame_beats(roce_packet(ROCE_READ_REQUEST, PSN, reth=(VA + k*part, RKEY, part), ackreq=1, dqpn=QPN + k), dw)
+        frame, c, left = [], 0, ports
+        while left and c < 20000:
+            if beats:
+                d, last, n = beats.pop(0)
+                yield roce.sink.data.eq(d); yield roce.sink.bytes.eq(n); yield roce.sink.valid.eq(1); yield roce.sink.last.eq(last)
+            else:
+                yield roce.sink.valid.eq(0); yield roce.sink.last.eq(0)
+            yield
+            if (yield roce.source.valid):
+                d, last, n = (yield roce.source.data), (yield roce.source.last), (yield roce.source.bytes)
+                frame += list(d.to_bytes(dw, "little")[:n if last else dw])
+                if last:
+                    p = parse_packet(frame)
+                    k = p["dqpn"] - HOST_QPN
+                    out[k].append((c, len(frame)))
+                    got[k] += bytes(p["payload"])
+                    if p["op"] in (ROCE_READ_RESP_LAST, ROCE_READ_RESP_ONLY):
+                        left -= 1
+                    frame = []
+            c += 1
+        assert left == 0
+    run_simulation(dut, generator())
+    assert b"".join(got[k] for k in range(ports)) == data[:length]
+    return out
+
+def striped_ns(length, ports, mem_cycles, dw=64):
+    """Node time (ns) of a READ cut over ``ports`` 25G ports: each port sends its frames in order,
+    a frame once it is whole (as TxPort), one after the other on its wire."""
+    cyc  = 1e3/SYS_MHZ
+    out  = striped(length, ports, mem_cycles, dw)
+    rx   = GT_NS + MAC_RX_NS + (ROCE_HEADER_RETH + 4 + PREAMBLE)*BYTE_NS + PORT_CYCLES*cyc
+    tail = PORT_CYCLES*cyc + MAC_TX_NS + GT_NS
+    end, core_last = 0.0, 0
+    for frames in out.values():
+        t = 0.0
+        for cycle, nbytes in frames:
+            t = max(t + 12*BYTE_NS, cycle*cyc) + (nbytes + PREAMBLE)*BYTE_NS   # 12 bytes between frames.
+            core_last = max(core_last, cycle)
+        end = max(end, t)
+    return dict(length=length, ports=ports, cycles_last=core_last, core_last_ns=round(core_last*cyc, 1),
+        node_ns=round(rx + end + tail, 1), gbps=round(length*8/(rx + end + tail), 2))
+
 # Budget -------------------------------------------------------------------------------------------
 
 def node_ns(path, length, mem_cycles, dw=64, cut_through=None):
@@ -135,7 +226,20 @@ def main():
     parser.add_argument("--mem-cycles", type=int, default=16, help="Memory: cycles from the command to the data.")
     parser.add_argument("--lengths",    default="64,1024,4096", help="READ lengths (bytes).")
     parser.add_argument("--json",       help="Write the results there.")
+    parser.add_argument("--stripe",     help="Instead: READs of these lengths (bytes) cut over 1, 2 and 4 ports (general path).")
     args = parser.parse_args()
+    if args.stripe:
+        rows = [striped_ns(int(x), ports, args.mem_cycles) for x in args.stripe.split(",") for ports in (1, 2, 4)]
+        print(f"Target at {SYS_MHZ:.0f} MHz, memory {args.mem_cycles} cycles, 25G ports, general path, one queue pair a port.")
+        print(f"{'READ':>7} {'ports':>5} {'last':>6} {'core':>8} {'node':>8} {'cable':>8} {'switch':>8} {'Gb/s':>6}  (cycles, ns, ns, us, us)")
+        for r in rows:
+            r["e2e_direct_ns"], r["e2e_switch_ns"] = end_to_end_ns(r["node_ns"], "direct"), end_to_end_ns(r["node_ns"], "switch")
+            print(f"{r['length']:>7} {r['ports']:>5} {r['cycles_last']:>6} {r['core_last_ns']:>8.0f} {r['node_ns']:>8.0f}"
+                  f" {r['e2e_direct_ns']/1e3:>8.2f} {r['e2e_switch_ns']/1e3:>8.2f} {r['gbps']:>6.1f}")
+        if args.json:
+            with open(args.json, "w") as f:
+                json.dump(dict(sys_mhz=SYS_MHZ, mem_cycles=args.mem_cycles, rows=rows), f, indent=2)
+        return
     rows = run(args.mem_cycles, [int(x) for x in args.lengths.split(",")])
     cyc  = 1e3/SYS_MHZ
     print(f"Target at {SYS_MHZ:.0f} MHz ({cyc:.2f} ns a cycle), memory {args.mem_cycles} cycles ({args.mem_cycles*cyc:.0f} ns), 25G ports.")
