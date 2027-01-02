@@ -598,10 +598,11 @@ class FabricRoCEWide(LiteXModule):
         # pair when DECIDE comes: the packet has been at the head of the queue for two cycles
         # (IDLE, CHECK), in which the processing writes nothing of a queue pair.
         msn_q = Signal(24); wva_q = Signal(64); wmr_q = Signal(mr_bits)
-        nak_q = Signal();   rc0_q = Signal();   rc1_q = Signal()
+        nak_q = Signal();   rc0_q = Signal();   rc1_q = Signal(); fresh_q = Signal()
         self.sync += [
             epsn.eq(qp_epsn[q_c]), msn_q.eq(qp_msn[q_c]), wva_q.eq(qp_wva[q_c]), wmr_q.eq(qp_wmr[q_c]),
             nak_q.eq(qp_nak[q_c]), rc0_q.eq(rc[0]["v"][q_c]), rc1_q.eq(rc[1]["v"][q_c]),
+            fresh_q.eq(qp_fresh[q_c]),
         ]
         # Registers too: the queue pair state is the one the decision sees (packets go through
         # IDLE and CHECK before DECIDE, the decision of the packet before being over).
@@ -776,7 +777,7 @@ class FabricRoCEWide(LiteXModule):
         def nak(syndrome, psn, msn):
             return [NextValue(naks, naks + 1)] + send(ROCE_ACK, psn, 1, syndrome, msn)
         def fatal(syndrome, psn, next_psn, qi):
-            return [*qp_epsn.wr(qi, next_psn), NextValue(qp_wact[qi], 0)] + nak(syndrome, psn, msn_q if qi is q else qp_msn[qi])
+            return [*qp_epsn.wr(qi, next_psn), NextValue(qp_wact[qi], 0)] + nak(syndrome, psn, msn_q)
 
         # End of a write packet: its queue pair (the data is placed, or is being placed by the mover).
         def write_book():
@@ -786,11 +787,11 @@ class FabricRoCEWide(LiteXModule):
                     NextValue(qp_wact[cq], 1),
                     *qp_wva.wr(cq, cva + clen),
                     *qp_wmr.wr(cq, cmr),
-                    *qp_wleft.wr(cq, Mux(w_first, e.dlen, qp_wleft[cq]) - clen)
+                    *qp_wleft.wr(cq, Mux(w_first, e.dlen, wl_r) - clen)
                 ).Else(
                     NextValue(qp_wact[cq], 0),
                     *qp_wleft.wr(cq, 0),
-                    *qp_msn.wr(cq, qp_msn[cq] + 1),
+                    *qp_msn.wr(cq, msn_q + 1),
                     NextValue(writes, writes + 1)
                 ),
             ]
@@ -800,7 +801,7 @@ class FabricRoCEWide(LiteXModule):
             return write_book() + [
                 If(need_ack,
                     NextValue(acks, acks + 1),
-                    *send(ROCE_ACK, e.psn, 1, ROCE_SYN_ACK, qp_msn[cq] + (w_last | w_only))
+                    *send(ROCE_ACK, e.psn, 1, ROCE_SYN_ACK, msn_q + (w_last | w_only))
                 ).Else(
                     e.ready.eq(1),
                     NextValue(packets, packets + 1),
@@ -885,6 +886,15 @@ class FabricRoCEWide(LiteXModule):
         self.comb += rc_any.eq(one)
         self.comb += sel.eq(Mux(abv_any, abv_r, Mux(one, any_r, rr)))
         self.sync += sel_r.eq(sel)
+        # Its context and its miss flag, registers as sel_r is (the multiplexer of every queue
+        # pair's flag is not in front of RSTEP). The configuration clearing it in that cycle counts.
+        sel_ok     = Signal()
+        sel_missed = Signal()
+        self.sync += [
+            sel_ok.eq(rc[0]["v"][sel] & ~(qp_cfg.we & (qp_cfg.index == sel))),
+            sel_missed.eq(rc_missed[sel]),
+        ]
+        missed_c = Signal()   # The miss of the READ being answered is reported (rc_missed of cq).
 
         self.fsm = fsm = FSM(reset_state="IDLE")
         # Idle (the memory tier evicts a page then): no packet being done with or queued but one
@@ -906,7 +916,7 @@ class FabricRoCEWide(LiteXModule):
             )
         )
         fsm.act("CHECK",
-            If(qok & qp_fresh[q], NextState("QP-INIT")).Else(NextState("DECIDE"))
+            If(qok & fresh_q, NextState("QP-INIT")).Else(NextState("DECIDE"))
         )
         # A queue pair configured since its last packet: its PSN and MSN from the configuration.
         qp_init = Signal()
@@ -1074,7 +1084,7 @@ class FabricRoCEWide(LiteXModule):
                         NextValue(acks, acks + 1),
                         txq.sink.valid.eq(1),
                         txq.sink.op.eq(ROCE_ACK), txq.sink.psn.eq(e.psn), txq.sink.aeth.eq(1),
-                        txq.sink.syn.eq(ROCE_SYN_ACK), txq.sink.msn.eq(qp_msn[cq] + (w_last | w_only)),
+                        txq.sink.syn.eq(ROCE_SYN_ACK), txq.sink.msn.eq(msn_q + (w_last | w_only)),
                         txq.sink.paylen.eq(0), txq.sink.cnp.eq(0), txq.sink.data.eq(0),
                         txq.sink.wait.eq(1), txq.sink.job.eq(jobs_pushed + 1),
                     ),
@@ -1160,8 +1170,8 @@ class FabricRoCEWide(LiteXModule):
         ]
         fsm.act("RSTEP",
             # sel_r: chosen in IDLE (the contexts as they were then; one gone since: back to IDLE).
-            If(rc[0]["v"][sel_r],
-                NextValue(cq, sel_r), NextValue(rr, sel_r),
+            If(sel_ok,
+                NextValue(cq, sel_r), NextValue(rr, sel_r), NextValue(missed_c, sel_missed),
                 NextValue(cva, rc[0]["va"][sel_r]), NextValue(cmr, rc[0]["mr"][sel_r]),
                 NextValue(rleft, rc[0]["left"][sel_r]), NextValue(rpsn, rc[0]["psn"][sel_r]),
                 NextValue(rmsn, rc[0]["msn"][sel_r]), NextValue(rfirst, rc[0]["first"][sel_r]),
@@ -1238,7 +1248,7 @@ class FabricRoCEWide(LiteXModule):
         # A page not here: its miss reported (once), the READ kept: its next response packets
         # go out once the memory tier has brought the page in (the queue pairs after it go on).
         fsm.act("READ-MISS",
-            If(~rc_missed[cq],
+            If(~missed_c,
                 miss_fifo.sink.valid.eq(1),
                 miss_fifo.sink.entry.eq(wi),
                 NextValue(misses, misses + 1),
