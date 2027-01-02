@@ -15,7 +15,8 @@ queue pair, as the client library of a GPU server does.
         --ops put:a:256=01,get:a:256=0,flush,crash@0,get:a:256=1
 
 One or more ports (``--path``): the first to the primary memory server, the next to the backup.
-``put:KEY:SIZE``: on every memory server that answers, alloc, RDMA WRITE of a pattern from the
+``--lanes N``: N queue pairs to each memory server, a get of 256 bytes or more cut over them (its
+``parts`` in the output). ``put:KEY:SIZE``: on every memory server that answers, alloc, RDMA WRITE of a pattern from the
 key, commit. ``get:KEY:SIZE``: lookup and RDMA READ, from the primary, else the backup, compared
 with the pattern. Expectations after ``=``: the paths that must hold a put, the path that must
 serve a get (or ``miss``). ``flush``, ``card`` (counters), ``crash`` (the memory server exits at
@@ -37,6 +38,8 @@ import argparse
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
 from exiom.connect import Client
+
+from bench.u55c_emu.gpu_node import stripes
 
 from pyverbs.device import Context
 from pyverbs.pd     import PD
@@ -87,26 +90,40 @@ def ipv4_gid(value):
     return "0000:0000:0000:0000:0000:ffff:%04x:%04x" % (value >> 16, value & 0xffff)
 
 class RxeNode:
-    def __init__(self, dev, server, tenant="default", size=1 << 16, timeout=18, retry_cnt=7, port=None):
+    """A port to one memory server. ``lanes``: queue pairs to it (1: one, as before); with several,
+    a get of ``stripe_min`` bytes or more is cut in as many READs (``gpu_node.stripes``), posted
+    together, each into its place of the buffer."""
+    def __init__(self, dev, server, tenant="default", size=1 << 16, timeout=18, retry_cnt=7, port=None,
+        lanes=1, align=128, stripe_min=None):
         self.dev = dev
         self.ctx = Context(name=dev)
         self.pd  = PD(self.ctx)
         self.cq  = CQ(self.ctx, 64)
         self.mr  = MR(self.pd, size, e.IBV_ACCESS_LOCAL_WRITE)
-        cap = QPCap(max_send_wr=16, max_recv_wr=1, max_send_sge=1, max_recv_sge=1)
-        self.qp  = QP(self.pd, QPInitAttr(qp_type=e.IBV_QPT_RC, scq=self.cq, rcq=self.cq, cap=cap))
         self.gid_index, self.ip = roce_v2_gid(dev)
         self.netdev, self.mac = netdev_mac(dev)
-        self.psn = random.randrange(1 << 24)
         self.tenant = tenant
+        self.align  = align
+        self.stripe_min = 2*align if stripe_min is None else stripe_min
         self.ctl = Client(server, timeout=60)
+        self.qps, self.targets = [], []
+        for _ in range(lanes):
+            qp, target = self._connect(timeout, retry_cnt, port)
+            self.qps.append(qp)
+            self.targets.append(target)
+        self.qp, self.target = self.qps[0], self.targets[0]
+
+    def _connect(self, timeout, retry_cnt, port):
+        """A queue pair, connected to one the memory server gives for it."""
+        cap = QPCap(max_send_wr=16, max_recv_wr=1, max_send_sge=1, max_recv_sge=1)
+        qp  = QP(self.pd, QPInitAttr(qp_type=e.IBV_QPT_RC, scq=self.cq, rcq=self.cq, cap=cap))
+        psn = random.randrange(1 << 24)
         # The UDP source port rxe uses for the queue pair (as the kernel computes it); the target
         # answers to the RoCE port whatever this is.
-        sport = 0xc000 | (self.qp.qp_num & 0x3fff)
+        sport = 0xc000 | (qp.qp_num & 0x3fff)
         extra = {} if port is None else dict(port=port)
-        r = self.request(op="connect", qpn=self.qp.qp_num, psn=self.psn, mac=self.mac,
+        r = self.request(op="connect", qpn=qp.qp_num, psn=psn, mac=self.mac,
             ip=ip_int(self.ip), sport=sport, **extra)
-        self.target = r
         gr = GlobalRoute(dgid=GID(ipv4_gid(r["ip"])), sgid_index=self.gid_index,
             hop_limit=64)
         attr = QPAttr(port_num=1)
@@ -114,7 +131,7 @@ class RxeNode:
         attr.path_mtu           = MTUS[r["pmtu"]]
         attr.dest_qp_num        = r["qpn"]
         attr.rq_psn             = 0
-        attr.sq_psn             = self.psn
+        attr.sq_psn             = psn
         attr.max_rd_atomic      = 1
         attr.max_dest_rd_atomic = 1
         attr.min_rnr_timer      = 12
@@ -122,7 +139,8 @@ class RxeNode:
         attr.retry_cnt          = retry_cnt
         attr.rnr_retry          = 7
         attr.ah_attr            = AHAttr(gr=gr, is_global=1, port_num=1)
-        self.qp.to_rts(attr)
+        qp.to_rts(attr)
+        return qp, r
 
     def request(self, **message):
         r = self.ctl.request(tenant=self.tenant, **message)
@@ -131,19 +149,28 @@ class RxeNode:
         return r
 
     def _post(self, opcode, rkey, va, length, wait=120.0):
-        sge = SGE(self.mr.buf, length, self.mr.lkey)
-        wr  = SendWR(opcode=opcode, num_sge=1, sg=[sge], send_flags=e.IBV_SEND_SIGNALED)
-        wr.set_wr_rdma(rkey, va)
-        self.qp.post_send(wr)
-        end = time.monotonic() + wait
+        self._post_many(opcode, [(self.qp, rkey, va, 0, length)], wait)
+
+    def _post_many(self, opcode, parts, wait=120.0):
+        """Work requests ``(queue pair, rkey, va, offset in the buffer, length)`` posted together;
+        returns once each has its completion."""
+        for qp, rkey, va, offset, length in parts:
+            sge = SGE(self.mr.buf + offset, length, self.mr.lkey)
+            wr  = SendWR(opcode=opcode, num_sge=1, sg=[sge], send_flags=e.IBV_SEND_SIGNALED)
+            wr.set_wr_rdma(rkey, va)
+            qp.post_send(wr)
+        left = len(parts)
+        end  = time.monotonic() + wait
         while time.monotonic() < end:
-            n, wcs = self.cq.poll()
-            if n:
-                wc = wcs[0]
+            n, wcs = self.cq.poll(len(parts))
+            for wc in wcs[:max(n, 0)]:
                 if wc.status != e.IBV_WC_SUCCESS:
                     raise RuntimeError(f"Work completion status {wc.status} (opcode {opcode}).")
+                left -= 1
+            if left == 0:
                 return
-            time.sleep(0.005)
+            if not n:
+                time.sleep(0.005)
         raise TimeoutError("No work completion.")
 
     def put(self, key, length):
@@ -161,16 +188,21 @@ class RxeNode:
         return True, dict(alloc=t1 - t0, write=t2 - t1, commit=t3 - t2, va=a["va"])
 
     def get(self, key, length):
-        """(right, phase times): lookup (TCP), read (RDMA READ to its completion)."""
+        """(right, phase times): lookup (TCP), read (RDMA READ to its completion; ``parts``: the
+        READs it was cut in)."""
         t0 = time.monotonic()
         l = self.request(op="lookup", key=key)
         assert l["length"] == length, l
         t1 = time.monotonic()
         self.mr.write(bytes(length), length, 0)
-        self._post(e.IBV_WR_RDMA_READ, l["rkey"], l["va"], length)
+        if len(self.qps) == 1 or length < self.stripe_min:
+            parts = [(0, length)]
+        else:
+            parts = stripes(length, len(self.qps), self.align)
+        self._post_many(e.IBV_WR_RDMA_READ, [(qp, l["rkey"], l["va"] + o, o, n) for qp, (o, n) in zip(self.qps, parts)])
         t2 = time.monotonic()
         data = self.mr.read(length, 0)
-        return data == pattern(key, length), dict(lookup=t1 - t0, read=t2 - t1, va=l["va"])
+        return data == pattern(key, length), dict(lookup=t1 - t0, read=t2 - t1, va=l["va"], parts=len(parts))
 
     def counters(self):
         """rxe's own counters of the device (retries, timeouts, NAKs seen, ...)."""
@@ -189,18 +221,18 @@ class PoolNode:
     answer at the start is down."""
     FAILURES = (TimeoutError, ConnectionError, OSError, RuntimeError, KeyError)
 
-    def __init__(self, paths, tenant="default"):
+    def __init__(self, paths, tenant="default", lanes=1):
         self.paths = []
         for dev, server, port in paths:
             try:
-                node = RxeNode(dev, server, tenant, port=port)
+                node = RxeNode(dev, server, tenant, port=port, lanes=lanes)
             except self.FAILURES as error:
                 node = None
                 print(json.dumps(dict(dev=dev, server=list(server), up=False,
                     error=f"{type(error).__name__}: {error}")), flush=True)
             else:
                 print(json.dumps(dict(dev=dev, server=list(server), up=True, netdev=node.netdev,
-                    ip=node.ip, qpn=node.qp.qp_num, target_qpn=node.target["qpn"],
+                    ip=node.ip, qpn=node.qp.qp_num, target_qpn=node.target["qpn"], lanes=len(node.qps),
                     target_ip=ip_text(node.target["ip"]), pmtu=node.target["pmtu"])), flush=True)
             self.paths.append(node)
 
@@ -235,10 +267,11 @@ class PoolNode:
         for node in self.paths:
             if node is None:
                 continue
-            try:
-                node.request(op="disconnect", qpn=node.target["qpn"])
-            except Exception:
-                pass # Its memory server is gone.
+            for target in node.targets:
+                try:
+                    node.request(op="disconnect", qpn=target["qpn"])
+                except Exception:
+                    pass # Its memory server is gone.
 
     def control(self, i, op):
         node = self.paths[i]
@@ -286,6 +319,8 @@ def main():
     p.add_argument("--ops",    required=True,
         help="put:KEY:SIZE[=PATHS], get[@PATH]:KEY:SIZE[=PATH|=miss], flush[@PATH], card[@PATH], crash@PATH")
     p.add_argument("--stage",  default="", help="Name of this step, in every line of output.")
+    p.add_argument("--lanes",  type=int, default=1,
+        help="Queue pairs to each memory server: a get of 256 bytes or more is cut over them.")
     a = p.parse_args()
     paths = []
     for spec in a.path:
@@ -293,7 +328,7 @@ def main():
         server, _, port = rest.partition("#")
         host, sport = server.rsplit(":", 1)
         paths.append((dev, (host, int(sport)), int(port) if port else None))
-    pool = PoolNode(paths, a.tenant)
+    pool = PoolNode(paths, a.tenant, a.lanes)
     before = [n.counters() if n else {} for n in pool.paths]
     ok = True
     for op in a.ops.split(","):

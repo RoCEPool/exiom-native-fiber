@@ -9,7 +9,8 @@ A GPU server of the emulated cluster: a dual-port network card (RoCEv2 RC reques
 software) and the client library of the memory pool, with a primary and a backup memory server.
 
 ``SoftNIC``: one port of the card; ``QueuePair``: RDMA WRITE and READ, PSNs, retransmission on
-timeout or sequence NAK. It stands in for the commercial card of the GPU servers where there is
+timeout or sequence NAK; ``read_many``: READs of several queue pairs run together (a large READ
+cut over the queue pairs, and the ports, of a ``Path``). It stands in for the commercial card of the GPU servers where there is
 none (the tests on one host); on Linux with the kernel's RoCE (rxe, or a real card) the same
 cluster runs with ibverbs instead.
 
@@ -194,52 +195,112 @@ class QueuePair:
         raise TimeoutError("WRITE not acknowledged.")
 
     def read(self, va, rkey, length, timeout=4.0, tries=8):
-        n = max(1, -(-length // self.pmtu))
-        first = self.psn
-        for attempt in range(tries):
-            self.inbox.clear()
-            self.nic.link.send(self._frame(ROCE_READ_REQUEST, first, b"", (va, rkey, length)))
-            got = {}
-            result = {}
-            def done(pkt):
-                if pkt["op"] == ROCE_ACK and is_nak(pkt["syn"]):
-                    result["nak"] = pkt["syn"]
-                    return True
-                if pkt["op"] in (ROCE_READ_RESP_FIRST, ROCE_READ_RESP_MID, ROCE_READ_RESP_LAST, ROCE_READ_RESP_ONLY):
-                    i = (pkt["psn"] - first) & 0xffffff
-                    if i < n:
-                        got[i] = pkt["payload"]
-                    return len(got) == n
-                return False
-            if self._wait(done, timeout) and len(got) == n:
-                self.psn = (first + n) & 0xffffff
-                return b"".join(got[i] for i in range(n))[:length]
-            if result.get("nak") not in (None, ROCE_NAK_SEQUENCE):
-                self.psn = (first + 1) & 0xffffff
-                raise RemoteError(f"READ NAK 0x{result['nak']:02x}")
-            self._backoff(attempt)
-        raise TimeoutError("READ not answered.")
+        return read_many([(self, va, rkey, length)], timeout, tries)[0]
+
+def read_many(reads, timeout=4.0, tries=8):
+    """RDMA READs ``(queue pair, va, rkey, length)`` run together: every request is sent, then the
+    responses are taken as they come, whatever their queue pair and port. A READ not answered in
+    ``timeout`` is asked again alone (the others are not). Returns the data of each, in order."""
+    RESPONSES = (ROCE_READ_RESP_FIRST, ROCE_READ_RESP_MID, ROCE_READ_RESP_LAST, ROCE_READ_RESP_ONLY)
+    jobs = [dict(qp=qp, va=va, rkey=rkey, length=length, n=max(1, -(-length // qp.pmtu)), first=qp.psn,
+        got={}, nak=None) for qp, va, rkey, length in reads]
+    assert len({id(j["qp"]) for j in jobs}) == len(jobs), "One READ at a time on a queue pair."
+    nics = list({id(j["qp"].nic): j["qp"].nic for j in jobs}.values())
+    def complete(j):
+        return len(j["got"]) == j["n"]
+    def take(j):
+        qp = j["qp"]
+        while qp.inbox:
+            pkt = qp.inbox.pop(0)
+            if pkt["op"] == ROCE_ACK and is_nak(pkt["syn"]):
+                j["nak"] = pkt["syn"]
+            elif pkt["op"] in RESPONSES:
+                i = (pkt["psn"] - j["first"]) & 0xffffff
+                if i < j["n"]:
+                    j["got"][i] = pkt["payload"]
+    for attempt in range(tries):
+        pending = [j for j in jobs if not complete(j)]
+        for j in pending:
+            j["got"], j["nak"] = {}, None
+            j["qp"].inbox.clear()
+            j["qp"].nic.link.send(j["qp"]._frame(ROCE_READ_REQUEST, j["first"], b"", (j["va"], j["rkey"], j["length"])))
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            for nic in nics:
+                nic.poll(0.0)
+            for j in pending:
+                take(j)
+            if all(complete(j) or j["nak"] is not None for j in pending):
+                break
+            if len(nics) == 1:
+                nics[0].poll(min(0.05, max(0.0, end - time.monotonic())))
+            else:
+                nics[0].link.wait(0.0005)
+        failed = [j for j in jobs if j["nak"] not in (None, ROCE_NAK_SEQUENCE)]
+        if failed:
+            for j in jobs:
+                j["qp"].psn = (j["first"] + (j["n"] if complete(j) else 1)) & 0xffffff
+            raise RemoteError(f"READ NAK 0x{failed[0]['nak']:02x}")
+        if all(complete(j) for j in jobs):
+            for j in jobs:
+                j["qp"].psn = (j["first"] + j["n"]) & 0xffffff
+            return [b"".join(j["got"][i] for i in range(j["n"]))[:j["length"]] for j in jobs]
+        for j in jobs:
+            if not complete(j):
+                j["qp"].retransmits += 1
+        time.sleep(min(2.0, 0.2*(attempt + 1)))
+    raise TimeoutError("READ not answered.")
+
+def stripes(length, lanes, align):
+    """(offset, length) of the parts of a READ cut over ``lanes`` queue pairs: equal parts, multiples
+    of ``align`` bytes but the last one; fewer parts than lanes when the READ is short."""
+    part = -(-(-(-length // lanes)) // align)*align
+    return [(o, min(part, length - o)) for o in range(0, length, part)] if length else [(0, 0)]
 
 # Pool client --------------------------------------------------------------------------------------
 
 class Path:
-    """A port of the card to one memory server: its queue pair and its connection exchange."""
-    def __init__(self, nic, address, tenant):
+    """A port of the card to one memory server: its queue pair and its connection exchange.
+
+    ``lanes``: queue pairs to this memory server (1: as before). With several, a ``get`` of
+    ``stripe_min`` bytes or more is cut in as many READs, run together (``read_many``) and put
+    back in order. ``nics``: more ports cabled to the same memory server; the lanes go round them
+    (lane ``i`` on port ``i`` modulo the ports), so the parts of a READ cross different cables."""
+    def __init__(self, nic, address, tenant, lanes=1, nics=(), align=128, stripe_min=None):
         self.nic     = nic
+        self.nics    = [nic] + list(nics)
+        self.lanes   = lanes
+        self.align   = align
+        self.stripe_min = 2*align if stripe_min is None else stripe_min
         self.address = address
         self.tenant  = tenant
         self.ctl     = None
         self.qp      = None
+        self.qps     = []
+        self.striped = 0   # Gets cut over the lanes.
 
     def connect(self, timeout=30.0):
         self.ctl = Client(self.address, timeout=timeout)
-        self.qp  = self.nic.create_qp()
-        r = self.ctl.request(op="connect", tenant=self.tenant, qpn=self.qp.qpn, psn=self.qp.psn,
-            mac=self.nic.mac, ip=self.nic.ip, sport=self.qp.sport)
-        if not r["ok"]:
-            raise ConnectionError(r["error"])
-        self.qp.connect(r["qpn"], r["mac"], r["ip"], r["pmtu"])
-        return r
+        self.qps = []
+        for lane in range(self.lanes):
+            nic = self.nics[lane % len(self.nics)]
+            qp  = nic.create_qp()
+            r = self.ctl.request(op="connect", tenant=self.tenant, qpn=qp.qpn, psn=qp.psn,
+                mac=nic.mac, ip=nic.ip, sport=qp.sport)
+            if not r["ok"]:
+                raise ConnectionError(r["error"])
+            qp.connect(r["qpn"], r["mac"], r["ip"], r["pmtu"])
+            self.qps.append(qp)
+            if lane == 0:
+                first = r
+        self.qp = self.qps[0]
+        return first
+
+    def disconnect(self):
+        """The queue pairs given back to the memory server."""
+        for qp in self.qps:
+            self.ctl.request(op="disconnect", tenant=self.tenant, qpn=qp.dqpn)
+        self.qps, self.qp = [], None
 
     def request(self, **message):
         r = self.ctl.request(tenant=self.tenant, **message)
@@ -255,7 +316,11 @@ class Path:
 
     def get(self, key):
         l = self.request(op="lookup", key=key)
-        return self.qp.read(l["va"], l["rkey"], l["length"])
+        if len(self.qps) == 1 or l["length"] < self.stripe_min:
+            return self.qp.read(l["va"], l["rkey"], l["length"])
+        parts = stripes(l["length"], len(self.qps), self.align)
+        self.striped += 1
+        return b"".join(read_many([(qp, l["va"] + o, l["rkey"], n) for qp, (o, n) in zip(self.qps, parts)]))
 
 class PoolClient:
     """``paths[0]``: primary memory server, ``paths[1]``: backup."""
