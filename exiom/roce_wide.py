@@ -863,8 +863,20 @@ class FabricRoCEWide(LiteXModule):
         contexts = [rc[0]["v"][i] for i in range(qps)]
         above    = Signal(qps)   # Queue pairs above rr (a cycle after rr).
         self.sync += above.eq(Cat(*[rr < i for i in range(qps)]))
-        any_v, any_i = lowest(contexts)
-        abv_v, abv_i = lowest([contexts[i] & above[i] for i in range(qps)])
+        def lowest_of(bits):
+            # Past 64 queue pairs, the tree in two halves with registers between (groups of 16):
+            # a cycle more between the contexts and sel_r.
+            if len(bits) <= 64:
+                return lowest(bits)
+            groups = [lowest(bits[k:k + 16]) for k in range(0, len(bits), 16)]
+            gv = [Signal(name=f"sel_group_v{k}") for k in range(len(groups))]
+            gi = Array(Signal(4, name=f"sel_group_i{k}") for k in range(len(groups)))
+            self.sync += [gv[k].eq(v) for k, (v, _) in enumerate(groups)]
+            self.sync += [gi[k].eq(i) for k, (_, i) in enumerate(groups)]
+            v, g = lowest(gv)
+            return v, Cat(gi[g], g)
+        any_v, any_i = lowest_of(contexts)
+        abv_v, abv_i = lowest_of([contexts[i] & above[i] for i in range(qps)])
         any_r = Signal(qp_bits); abv_r = Signal(qp_bits); abv_any = Signal(); one = Signal()
         self.sync += [any_r.eq(any_i), abv_r.eq(abv_i), abv_any.eq(abv_v), one.eq(any_v)]
         # A context somewhere, a cycle later (the OR of every queue pair's flag is as deep as

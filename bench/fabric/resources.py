@@ -341,7 +341,7 @@ def main():
         r["FF%"]   = round(100*r["FF"]/DEVICE_FF, 1)
         r["TIME"]  = round(time.time() - start)
         print(f"{name:34s}" + "".join(f"{str(r[k]):>10s}" for k in COLUMNS) + f"{r['LUT%']:>8}{r['FF%']:>8}{r['TIME']:>7}s", flush=True)
-        print("    longest path through: " + ", ".join(r["WHERE"][:12] + r["WHERE"][-1:]), flush=True)
+        print("    longest path through: " + ", ".join(r["WHERE"][:12] + (r["WHERE"][-1:] if len(r["WHERE"]) > 12 else [])), flush=True)
         rows.append([name] + [r[k] for k in COLUMNS] + [r["LUT%"], r["FF%"], r["FAMILY"]])
 
     for path in [args.json, args.markdown]:

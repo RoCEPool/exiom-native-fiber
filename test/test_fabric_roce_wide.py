@@ -327,9 +327,15 @@ class TestFabricRoCEWide(unittest.TestCase):
         # each its own requester, PSN and place in the region; a WRITE then a READ on each, the
         # requests of all in back to back, the answers to each its own. Then a queue pair
         # configured again (another requester, another PSN): its counters start again.
-        dut    = WideDUT(qps=64)
+        self.many_queue_pairs(64, [0, 1, 5, 17, 30, 31, 32, 33, 47, 62, 63, 40])
+
+    def test_many_queue_pairs_256(self):
+        # Past 64, the next queue pair to answer is found in one more cycle.
+        self.many_queue_pairs(256, [0, 5, 17, 15, 16, 32, 33, 64, 128, 200, 254, 255])
+
+    def many_queue_pairs(self, qps, used):
+        dut    = WideDUT(qps=qps)
         frames = [local(1024*i) for i in range(4)]
-        used   = [0, 1, 5, 17, 30, 31, 32, 33, 47, 62, 63, 40]
         psn0   = {k: (0x100000 + 0x1111*k) & 0xffffff for k in used}
         data   = {k: pattern(256, salt=k) for k in used}
         def set_qp(k, dqpn, psn):
