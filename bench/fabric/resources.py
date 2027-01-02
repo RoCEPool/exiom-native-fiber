@@ -256,6 +256,14 @@ def parse_levels(netlist):
             if ins & outs:
                 nets += ["to " + names[b] for p, bits in cell["connections"].items() if p in OUTPUTS for b in bits if b in names]
     nets += ["to " + names[b] for b in outs if b in names and any(b in pb["bits"] for pb in module.get("ports", {}).values())]
+    # The named nets the path goes through, from its start to its end, each once.
+    via = []
+    for name in reversed(path):
+        for p, bits in module["cells"][name]["connections"].items():
+            for b in bits:
+                if driver.get(b) == name and b in names and names[b] not in via:
+                    via.append(names[b])
+    nets = sorted(set(nets), key=nets.index) + ["via " + " > ".join(via)]
     return depth[end], nets
 
 def write_verilog(top, path):
@@ -333,7 +341,7 @@ def main():
         r["FF%"]   = round(100*r["FF"]/DEVICE_FF, 1)
         r["TIME"]  = round(time.time() - start)
         print(f"{name:34s}" + "".join(f"{str(r[k]):>10s}" for k in COLUMNS) + f"{r['LUT%']:>8}{r['FF%']:>8}{r['TIME']:>7}s", flush=True)
-        print("    longest path through: " + ", ".join(r["WHERE"][:12]), flush=True)
+        print("    longest path through: " + ", ".join(r["WHERE"][:12] + r["WHERE"][-1:]), flush=True)
         rows.append([name] + [r[k] for k in COLUMNS] + [r["LUT%"], r["FF%"], r["FAMILY"]])
 
     for path in [args.json, args.markdown]:

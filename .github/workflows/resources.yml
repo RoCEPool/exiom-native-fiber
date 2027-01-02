@@ -28,6 +28,8 @@ jobs:
           - {nodes: 0,   ports: 0,  hours: false, roce: 64}
           - {nodes: 0,   ports: 0,  hours: false, roce: 128}
           # The same with more queue pairs (the target alone).
+          - {nodes: 0,   ports: 0,  hours: false, roce: 64,  qps: 64}
+          - {nodes: 0,   ports: 0,  hours: false, roce: 64,  qps: 256}
           - {nodes: 0,   ports: 0,  hours: false, roce: 128, qps: 64}
           - {nodes: 0,   ports: 0,  hours: false, roce: 128, qps: 256}
           - {nodes: 32,  ports: 8,  hours: false}
