@@ -49,12 +49,12 @@ def remote(word):
     return pool_address(1, word, WINDOW_BITS)
 
 class WideDUT(DUT):
-    def __init__(self, pmtu=4096, page_bits=12, latency=16, slots=4, dw=64):
+    def __init__(self, pmtu=4096, page_bits=12, latency=16, slots=4, dw=64, qps=2):
         DUT.__init__(self, two_tier(2), size=1024)
         self.pool = FabricPool(self.nodes[0], window_bits=WINDOW_BITS, chunk=16, busy_wait=16)
         self.wmem = WideMemory(lines_of(dw), dw=dw, ports=2, latency=latency)
         self.roce = FabricRoCEWide(self.wmem.ports[0], self.pool, node_id=0, window_bits=WINDOW_BITS,
-            mac=MAC, ip=IP, dw=dw, qpn_base=QPN, qps=2, mrs=4, pt_entries=128, page_bits=page_bits,
+            mac=MAC, ip=IP, dw=dw, qpn_base=QPN, qps=qps, mrs=4, pt_entries=128, page_bits=page_bits,
             pmtu=pmtu, cnp_interval=2000, slots=slots)
         self.page = 1 << page_bits
 
@@ -321,6 +321,89 @@ class TestFabricRoCEWide(unittest.TestCase):
                         yield dut.roce.pt_cfg.we.eq(0)
                 yield
         run_simulation(dut, [requester_side(), host_side()])
+
+    def test_many_queue_pairs(self):
+        # 64 queue pairs, 12 of them used at once (the first, the last, and across the table):
+        # each its own requester, PSN and place in the region; a WRITE then a READ on each, the
+        # requests of all in back to back, the answers to each its own. Then a queue pair
+        # configured again (another requester, another PSN): its counters start again.
+        self.many_queue_pairs(64, [0, 1, 5, 17, 30, 31, 32, 33, 47, 62, 63, 40])
+
+    def test_many_queue_pairs_256(self):
+        # Past 64, the next queue pair to answer is found in one more cycle.
+        self.many_queue_pairs(256, [0, 5, 17, 15, 16, 32, 33, 64, 128, 200, 254, 255])
+
+    def many_queue_pairs(self, qps, used):
+        dut    = WideDUT(qps=qps)
+        frames = [local(1024*i) for i in range(4)]
+        psn0   = {k: (0x100000 + 0x1111*k) & 0xffffff for k in used}
+        data   = {k: pattern(256, salt=k) for k in used}
+        def set_qp(k, dqpn, psn):
+            for name, value in dict(index=k, valid=1, dqpn=dqpn, mac=HOST_MAC, ip=HOST_IP, sport=SPORT, epsn=psn, pd=0).items():
+                yield getattr(dut.roce.qp_cfg, name).eq(value)
+            yield dut.roce.qp_cfg.we.eq(1)
+            yield
+            yield dut.roce.qp_cfg.we.eq(0)
+        def run(requests, answers):
+            """Frames in back to back; the packets out until ``answers`` of them."""
+            roce, dw = dut.roce, dut.roce.dw
+            beats = [b for f in requests for b in frame_beats(f, dw)]
+            out, frame = [], []
+            for _ in range(20000):
+                if beats:
+                    d, last, n = beats.pop(0)
+                    yield roce.sink.data.eq(d); yield roce.sink.bytes.eq(n); yield roce.sink.valid.eq(1); yield roce.sink.last.eq(last)
+                else:
+                    yield roce.sink.valid.eq(0); yield roce.sink.last.eq(0)
+                yield
+                if (yield roce.source.valid):
+                    d, last, n = (yield roce.source.data), (yield roce.source.last), (yield roce.source.bytes)
+                    frame += list(d.to_bytes(dw, "little")[:n if last else dw])
+                    if last:
+                        out.append(parse_packet(frame))
+                        frame = []
+                        if len(out) == answers:
+                            break
+            self.assertEqual(len(out), answers)
+            return out
+        def generator():
+            yield from configure(dut, frames)
+            for k in used:
+                yield from set_qp(k, 0x500 + k, psn0[k])
+            yield dut.roce.source.ready.eq(1)
+            yield
+            # Four WRITEs at a time (the receive slots), then all the READs (a context each).
+            for i in range(0, len(used), 4):
+                group = used[i:i + 4]
+                acks = yield from run([roce_packet(ROCE_WRITE_ONLY, psn0[k], payload=data[k], reth=(VA + 256*used.index(k), RKEY, 256),
+                    ackreq=1, dqpn=QPN + k) for k in group], len(group))
+                self.assertEqual(sorted((p["dqpn"], p["op"], p["syn"], p["psn"], p["msn"]) for p in acks),
+                    sorted((0x500 + k, ROCE_ACK, ROCE_SYN_ACK, psn0[k], 1) for k in group))
+            for i in range(0, len(used), 4):
+                group = used[i:i + 4]
+                rsp = yield from run([roce_packet(ROCE_READ_REQUEST, psn0[k] + 1, reth=(VA + 256*used.index(k), RKEY, 256),
+                    dqpn=QPN + k) for k in group], len(group))
+                for p in rsp:
+                    k = p["dqpn"] - 0x500
+                    self.assertIn(k, group)
+                    self.assertEqual((p["op"], p["psn"], p["msn"]), (ROCE_READ_RESP_ONLY, psn0[k] + 1, 2))
+                    self.assertEqual(bytes(p["payload"]), data[k])
+            # A packet for a queue pair not configured, and one ahead of its queue pair's PSN.
+            before = (yield dut.roce.qp_drops)
+            nak = yield from run([roce_packet(ROCE_READ_REQUEST, 0, reth=(VA, RKEY, 64), dqpn=QPN + 2),
+                                  roce_packet(ROCE_READ_REQUEST, psn0[17] + 5, reth=(VA, RKEY, 64), dqpn=QPN + 17)], 1)
+            self.assertEqual((yield dut.roce.qp_drops), before + 1)
+            self.assertEqual((nak[0]["dqpn"], nak[0]["syn"], nak[0]["psn"], nak[0]["msn"]), (0x500 + 17, ROCE_NAK_SEQUENCE, psn0[17] + 2, 2))
+            # Queue pair 33 to another requester: its PSN, its MSN from 0; its neighbours as they were.
+            yield from set_qp(33, 0x777, 0x000042)
+            rsp = yield from run([roce_packet(ROCE_READ_REQUEST, 0x000042, reth=(VA + 256*used.index(5), RKEY, 256), dqpn=QPN + 33),
+                                  roce_packet(ROCE_READ_REQUEST, psn0[32] + 2, reth=(VA + 256*used.index(32), RKEY, 256), dqpn=QPN + 32)], 2)
+            got = {p["dqpn"]: p for p in rsp}
+            self.assertEqual((got[0x777]["psn"], got[0x777]["msn"], bytes(got[0x777]["payload"])), (0x000042, 1, data[5]))
+            self.assertEqual((got[0x500 + 32]["psn"], got[0x500 + 32]["msn"], bytes(got[0x500 + 32]["payload"])), (psn0[32] + 2, 3, data[32]))
+            for counter in ["icrc_errors", "ignored", "busy_drops", "misses"]:
+                self.assertEqual((yield getattr(dut.roce, counter)), 0, counter)
+        run_simulation(dut, generator())
 
     def throughput(self, kind, pmtu=4096, packets=64, dw=64, rounds=1):
         dut = WideDUT(pmtu=pmtu, page_bits=12, dw=dw)

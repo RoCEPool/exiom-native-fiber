@@ -26,9 +26,10 @@ LUTs and 3456000 flip-flops.
 (exiom/roce_wide.py: 64 or 128 bytes per cycle, 4 KiB MTU, 16 queue pairs, 16 regions, 1024
 page table entries), its memory port, network beats and fabric pool port being the pins; and the
 ICRC engine alone (``WideICRC``: one of the two in the target), both with the XOR form of the
-CRC (the table form is for simulation). The queue pair and region tables
-and the dirty bits are registers here: hundreds of queue pairs need them in block RAM (a
-synthesis with 256 queue pairs and 4096 entries ran out of the memory of the CI runner).
+CRC (the table form is for simulation). ``--qps N``: the target alone with N queue pairs. The
+fields of the queue pairs are tables in distributed RAM, their flags registers; the regions and
+the dirty bits are registers (a synthesis with 256 queue pairs and 4096 entries, all registers,
+ran out of the memory of the CI runner).
 """
 
 import os
@@ -255,6 +256,14 @@ def parse_levels(netlist):
             if ins & outs:
                 nets += ["to " + names[b] for p, bits in cell["connections"].items() if p in OUTPUTS for b in bits if b in names]
     nets += ["to " + names[b] for b in outs if b in names and any(b in pb["bits"] for pb in module.get("ports", {}).values())]
+    # The named nets the path goes through, from its start to its end, each once.
+    via = []
+    for name in reversed(path):
+        for p, bits in module["cells"][name]["connections"].items():
+            for b in bits:
+                if driver.get(b) == name and b in names and names[b] not in via:
+                    via.append(names[b])
+    nets = sorted(set(nets), key=nets.index) + ["via " + " > ".join(via)]
     return depth[end], nets
 
 def write_verilog(top, path):
@@ -297,15 +306,18 @@ def main():
     parser.add_argument("--json",        default=None,      help="Save results to JSON file.")
     parser.add_argument("--markdown",    default=None,      help="Append the results as a Markdown table to this file.")
     parser.add_argument("--roce-wide",   default=None,      type=int, help="The wide RoCE target instead, bytes per beat (64, 128).")
+    parser.add_argument("--qps",         default=16,        type=int, help="With --roce-wide: queue pairs of the target (other than 16: the target alone).")
     args = parser.parse_args()
 
     results = {}
     rows    = []
     configurations = []
     if args.roce_wide:
-        configurations.append((f"ICRC engine, {args.roce_wide}-byte beats", lambda: ICRCTop(dw=args.roce_wide)))
-        configurations.append((f"RoCE target, {args.roce_wide}-byte beats, 16 QPs", lambda: RoCEWideTop(dw=args.roce_wide)))
-        if args.roce_wide == 128:
+        if args.qps == 16:
+            configurations.append((f"ICRC engine, {args.roce_wide}-byte beats", lambda: ICRCTop(dw=args.roce_wide)))
+        configurations.append((f"RoCE target, {args.roce_wide}-byte beats, {args.qps} QPs",
+            lambda: RoCEWideTop(dw=args.roce_wide, qps=args.qps)))
+        if args.roce_wide == 128 and args.qps == 16:
             configurations.append(("HBM adapter, 3 ports, 4 channels", lambda: WideAXITop("hbm")))
             configurations.append(("HBM adapter, 32 channels in sys", lambda: WideAXITop("hbm32")))
             configurations.append(("HBM channel (450 MHz)", lambda: WideAXITop("engine")))
@@ -329,7 +341,7 @@ def main():
         r["FF%"]   = round(100*r["FF"]/DEVICE_FF, 1)
         r["TIME"]  = round(time.time() - start)
         print(f"{name:34s}" + "".join(f"{str(r[k]):>10s}" for k in COLUMNS) + f"{r['LUT%']:>8}{r['FF%']:>8}{r['TIME']:>7}s", flush=True)
-        print("    longest path through: " + ", ".join(r["WHERE"][:12]), flush=True)
+        print("    longest path through: " + ", ".join(r["WHERE"][:12] + (r["WHERE"][-1:] if len(r["WHERE"]) > 12 else [])), flush=True)
         rows.append([name] + [r[k] for k in COLUMNS] + [r["LUT%"], r["FF%"], r["FAMILY"]])
 
     for path in [args.json, args.markdown]:
